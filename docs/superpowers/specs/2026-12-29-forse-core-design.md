@@ -142,14 +142,14 @@ struct Fact {
 }
 ```
 **Kind** — открытый реестр: каждый парсер объявляет схемы своих kind-ов (struct + serde).
-Обязательные общие поля в `attrs`: `host` (если известен), `user`, `sid`, `logon_id`,
+Обязательные общие поля в `attrs`: `host` (если известен), `account` (имя учётки), `sid`, `logon_id`,
 `process` (`pid`, `ppid`, `guid`, `image`, `cmdline`), `hash`, `path`, `ip`, `port`.
 
 **Entity** — сущности, к которым факты привязываются (`forse-core::entities`):
 | kind | канонический ключ `key` |
 |---|---|
 | Host | `host:<lower name>` (плюс machine GUID, если есть) |
-| User | `sid:<S-1-5-…>` (Win) / `uid:<host>:<uid>` / `user:<host>:<lower name>` |
+| User | `sid:<S-1-5-…>` (Win) / `uid:<host>:<uid>` / `acct:<host>:<lower name>` |
 | LogonSession | `logon:<host>:<logon_id>:<type>` |
 | Process | `procguid:<guid>` (предпочтительно) / `proc:<host>:<pid>:<start_ns>` |
 | File | `file:<sha256>` (если хеш есть) / `file:<host>:<vol>:<record>` / `path:<host>:<lower path>` |
@@ -206,6 +206,12 @@ CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT);   -- schema_version, настрой
 ```
 Индексы DuckDB — на `facts(kind)`, `facts(evidence_id)`, `entities(key)`, `edges(src)`, `edges(dst)`.
 Граф в памяти (petgraph) строится **только под запрос** (временное окно / вектор / тип), не целиком.
+
+**Один писатель на кейс.** Кейс открывается на запись одним процессом (advisory-lock
+`case.forse/lock`): GUI — писатель и запускает инжест/анализ внутри себя; CLI-команды,
+меняющие кейс (`add`, `analyze`), берут тот же лок и отказываются, если кейс уже открыт.
+Читающие команды (`facts`, `graph`, `report`) и вьюеры открывают БД read-only и могут
+работать параллельно. Сценарий «GUI открыт + `forse add` снаружи» в MVP не поддерживается.
 
 ### 5.4. Конвейер приёма и анализа
 
@@ -323,6 +329,10 @@ pcap, имя из профиля памяти, манифест коллекци
 kind-ов (EVTX BinXML, MFT record, registry value, PE header, TLS ClientHello/поток, запись
 журналов, структура памяти по офсету); командная палитра (Ctrl+K); тёмная тема.
 
+**Язык.** Идентификаторы модели (kind, relation, entity key, id правил) — всегда English.
+Строки UI и отчётов — через каталог i18n (`ru`, `en`), по умолчанию язык ОС (fallback en),
+переключатель в настройках; `title` правил — как в правиле (обычно en, ru-перевод опционален).
+
 **Граф-рендер:** собственный `egui::Painter` с viewport-culling и lanes-layout (X по
 времени, дорожки по векторам). Свой force-directed не используем. При >10⁴ видимых
 элементов — заготовленная точка расширения через `egui_wgpu::CallbackTrait` (instanced quads).
@@ -396,7 +406,14 @@ CLI и GUI — об одном `forse-core`; CLI обязателен для т�
 | UI | 60 fps до ~50–100k видимых элементов (culling); выше — wgpu-проход |
 | Железо | 16 ГБ RAM достаточно для 64–128 ГБ образов и 16–32 ГБ дампов; 8+ ядер — линейно |
 
+**Эталон для бенчмарков** фиксируется в `benches/README.md`: сейчас это машина разработки
+(archer: 16 потоков, 30 ГБ RAM, NVMe). Числа §7 — цели-ориентиры; фактические результаты
+каждого прогона пишутся в `benches/results/<дата>.md` (CPU/RAM/диск, коммит). Корпус для
+больших бенчмарков (≥10 ГБ) хранится вне `~/Projects` (свободно ~130 ГБ на `/srv`).
+
 ## 8. Порядок разработки и приёмка
+
+План детализируется на Ф0–Ф2 (MVP); Ф3–Ф5 — контуром, уточняются после Ф2.
 
 **Ф0 — Каркас (2–4 дня).** Workspace, схема кейса (DuckDB) + manifest, `forse new/add/status`,
 детект формата, хеширование, журнал покрытия; синтетические фикстуры.
@@ -438,13 +455,19 @@ Prefetch, pcap→flows, память pslist/cmdline/netscan; entity resolution; 
 2. **Открытые датасеты** (`corpus/` — скрипт скачивания): Digital Corpora (M57, govdocs),
    DFIRMadness Szechuan Sauce, MemLabs, образцы Volatility (Cridex, Win7SP1x64), тестовые
    образы libyal (EVTX/hive/ewf), pcap-примеры (Wireshark sample captures), OpenWrt-прошивки
-   (OpenWrt/DD-WRT), Linux-образы (Ubuntu cloud image).
-3. **Лабы владельца:** Windows VM (RDP-сессия «злоумышленника», Mimikatz-подобная активность,
-   служба/AnyDesk-подобный бинарь, Run-ключ, очистка журнала) + Linux VM (ssh-брутфорс, cron,
-   auditd); сбор: диск (raw/qcow2→raw), дамп памяти (WinPmem/AVML), pcap на бридже, EVTX и
-   логи; эталон = сценарий лабы. Владелец может дать готовую лабу — используем как
-   приёмочный тест Ф1–Ф3.
-4. **Дифференциальные оракулы:** процессы памяти — против Volatility 3; EVTX — против
+   (OpenWrt/DD-WRT), Linux-образы (Ubuntu cloud image). Интернет нужен только для
+   разработки/скачивания корпуса — рантайм офлайн. Диск: ~130 ГБ свободно на `/srv`,
+   корпус качаем выборочно с лимитом размера; аккаунты не требуются (если датасет
+   потребует — спросим владельца).
+3. **Лабы:** приоритетно — готовая лаба владельца (приёмочный тест Ф1–Ф3). Если её нет —
+   строим сами на PVE-стенде: Windows 10 22H2 x64 + Windows 11 x64 (по ресурсам) +
+   Ubuntu 22.04/24.04. Сценарий: RDP-сессия «злоумышленника», Mimikatz-подобная активность,
+   служба/AnyDesk-подобный бинарь, Run-ключ, очистка журнала; Linux: ssh-брутфорс, cron,
+   auditd. Сбор: диск (raw; qcow2→raw), дамп памяти (WinPmem/AVML), pcap на бридже, EVTX и
+   логи; эталон = сценарий лабы.
+4. **CI и Windows-проверка:** GitHub Actions `ubuntu-latest` + `windows-latest` (build + tests);
+   GUI на Windows проверяется в Windows-VM на PVE (Linux — основная машина разработки).
+5. **Дифференциальные оракулы:** процессы памяти — против Volatility 3; EVTX — против
    python-evtx/Hayabusa-выгрузок; MFT — против MFTECmd/`mft`-крейта; SRUM — против Yamato-бенчмарка.
 
 ## 10. Риски
@@ -463,7 +486,12 @@ Prefetch, pcap→flows, память pslist/cmdline/netscan; entity resolution; 
 ## 11. Что решено мной (проверить при чтении)
 
 - Лицензия: `MIT OR Apache-2.0` (двойная, стандарт Rust).
-- Репозиторий: `~/Projects/FORSe` (существующая git-заглушка), имя пакета `forse`.
+- Репозиторий: `~/Projects/FORSe` (существующая git-заглушка), remote `github.com/ilyastar9999/FORSe`
+  (публичный, open source), имя пакета `forse`.
+- Один писатель на кейс (advisory-lock); GUI — писатель; read-only команды параллельны.
+- Язык: идентификаторы — English; UI/отчёты — i18n ru/en (по умолчанию язык ОС).
+- План: детально Ф0–Ф2, Ф3–Ф5 контуром. CI: GitHub Actions (linux + windows).
+- Бенчмарки: эталон — archer (16 потоков, 30 ГБ RAM, NVMe); результаты в `benches/results/`.
 - Хранилище кейса: **DuckDB** (факты/сущности/рёбра) + `manifest.json` + `blobs/`.
 - UI: **egui 0.38 / eframe + wgpu**; граф — свой painter с lanes-layout (не `egui_graphs`).
 - «Вектор» = компонента по (principal, logon_session).
