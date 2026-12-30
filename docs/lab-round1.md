@@ -116,3 +116,18 @@ NTUSER.DAT out of the NTFS volume and ingests them.
   Re-running DC01 with the current binary: 85 733 EVTX facts + 403 registry facts → 17 findings
   (also `corr.external_logon`: RDP type 10 from 194.61.24.102 as Administrator, and
   `service_user_path` on the FTK/AD driver in Temp).
+
+
+## USN journal ($Extend\$UsnJrnl:$J)
+
+NTFS reader now exposes named $DATA streams and sparse runs (`ntfs_read_stream`,
+`read_runs_into`); the image pipeline finds `$UsnJrnl`, reads `$J` (9.2 MB in Szechuan DC01),
+registers it as evidence (`usn_journal`) and ingests `win.usn.file` facts (one per FRN:
+name, parent, first/last time, count, reason mask, created flag).
+
+- Szechuan DC01: 82 085 USN records → 11 564 files, 8 476 with FILE_CREATE; exact match with
+  an independent Python parser. `forse add` total: 97 700 facts (14.7 s), analyze 2.6 s.
+- New rule `corr.usn_service_link` (file created in USN ≤15 min before a service with an
+  absolute ImagePath is registered): after skipping %SystemRoot%-relative Windows components it
+  fires exactly on `C:\Windows\System32\coreupdater.exe` → service `coreupdater`
+  (same cluster as the `coreupdate` Run key). 18 findings total on DC01.
