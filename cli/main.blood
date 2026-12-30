@@ -97,6 +97,15 @@ priv fn cmd_add(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
                 "ok",
                 "format=${det.format.as_str()} (by ${det.how})",
             )?
+            if det.format is forse.core.Format.Evtx {
+                let (recs, nf) = forse.core.ingest_evtx_file(f, sha, eid)?
+                let _ = forse.core.insert_coverage(
+                    eid,
+                    "win.evtx@0.1.0",
+                    "ok",
+                    "records=${recs} facts=${nf}",
+                )?
+            }
             let short = sha[0u64..12u64].clone()
             say("added  ${size}  ${det.format.as_str()}  by ${det.how}  ${short}  ${f}")
             added += 1u64
