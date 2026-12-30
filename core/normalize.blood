@@ -676,6 +676,65 @@ pub fn analyze_prefetch() -> NormStats needs { sql.Db } fails { sql.Error } {
     NormStats { entities: n_ent, edges: n_edge, facts_scanned: n_facts }
 }
 
+
+@derive(sql.Row)
+priv struct SesRow {
+    id: i64
+    key: str
+    label: str
+    host: Option<i64>
+}
+
+/// Materialize session "vectors" (one per LogonSession): the principal user, the session,
+/// the host and every process linked through an in_session edge.
+pub fn build_vectors() -> u64 needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM vector_entities".exec()?
+    let _ = sql"DELETE FROM vectors".exec()?
+    let sessions = sql"SELECT id, key, label, host FROM entities WHERE kind = 'LogonSession' ORDER BY id".query_as<SesRow>()?
+    let n: u64 = 0u64
+    for s in sessions {
+        let user_id: Option<i64> = sql"SELECT src FROM edges WHERE dst = ${s.id} AND relation = 'logon' LIMIT 1".scalar_opt<i64>()?
+        let label: str = match user_id {
+            .Some(uid) => {
+                let ul = sql"SELECT label FROM entities WHERE id = ${uid}".scalar_opt<str>()? ?? "?".clone()
+                "${ul} @ ${s.label}".clone()
+            },
+            .None => s.label.clone(),
+        }
+        let host_id: i64 = s.host ?? 0i64
+        let _ = sql"INSERT INTO vectors (label, host_id, principal_key, first_ns, last_ns) VALUES (${label}, ${host_id}, ${s.key.clone()}, NULL, NULL)".exec()?
+        let vid = sql"SELECT last_insert_rowid()".scalar<i64>()?
+        let _ = sql"INSERT INTO vector_entities (vector_id, entity_id) VALUES (${vid}, ${s.id})".exec()?
+        if user_id is .Some(uid) {
+            let _ = sql"INSERT INTO vector_entities (vector_id, entity_id) VALUES (${vid}, ${uid})".exec()?
+        }
+        if s.host is .Some(hid) {
+            let _ = sql"INSERT INTO vector_entities (vector_id, entity_id) VALUES (${vid}, ${hid})".exec()?
+        }
+        // processes of the session (soft in_session edges point from Process to LogonSession)
+        let mut_cursor = true
+        for r in proc_rows_for_session(s.id)? {
+            let _ = sql"INSERT INTO vector_entities (vector_id, entity_id) VALUES (${vid}, ${r})".exec()?
+        }
+        n += 1u64
+    }
+    n
+}
+
+priv fn proc_rows_for_session(session_id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<i64> = Vec.new()
+    let rows = sql"SELECT src FROM edges WHERE dst = ${session_id} AND relation = 'in_session'".query_as<IdRow>()?
+    for r in rows {
+        out.push(r.src)
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct IdRow {
+    src: i64
+}
+
 test "norm keys are canonical" {
     assert canon_logon_id("0x00000000000003e7") == "0x3e7"
     assert canon_logon_id("0X8F3A1") == "0x8f3a1"

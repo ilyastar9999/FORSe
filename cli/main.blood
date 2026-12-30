@@ -3,7 +3,7 @@ namespace forse.cli
 
 pub const FORSE_VERSION: str = "0.1.0"
 
-const USAGE: str = "usage:\n  forse new <case-dir>\n  forse add <case-dir> <path>... [--host NAME]\n  forse analyze <case-dir>\n  forse status <case-dir>\n  forse facts <case-dir> [--kind KIND] [--limit N]\n  forse entities <case-dir> [--kind KIND] [--limit N]\n  forse edges <case-dir> [--limit N]\n  forse findings <case-dir> [--severity SEV] [--limit N]\n  forse timeline <case-dir> [--limit N] [--kind K] [--since ISO]\n  forse version"
+const USAGE: str = "usage:\n  forse new <case-dir>\n  forse add <case-dir> <path>... [--host NAME]\n  forse analyze <case-dir>\n  forse status <case-dir>\n  forse facts <case-dir> [--kind KIND] [--limit N]\n  forse entities <case-dir> [--kind KIND] [--limit N]\n  forse edges <case-dir> [--limit N]\n  forse findings <case-dir> [--severity SEV] [--limit N]\n  forse timeline <case-dir> [--limit N] [--kind K] [--since ISO]\n  forse graph <case-dir> [--format json|dot]\n  forse vectors <case-dir> [--limit N]\n  forse version"
 
 @derive(Copy, Eq, Show)
 pub enum CliError {
@@ -27,6 +27,8 @@ priv fn dispatch(cmd: str, argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.
         "edges" => cmd_edges(argv)?,
         "findings" => cmd_findings(argv)?,
         "timeline" => cmd_timeline(argv)?,
+        "graph" => cmd_graph(argv)?,
+        "vectors" => cmd_vectors(argv)?,
         "version" | "--version" => {
             say("forse ${FORSE_VERSION}")
             0u8
@@ -283,6 +285,8 @@ priv fn cmd_analyze(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     say("analyze: prefetch facts ${sp.facts_scanned}, new entities ${sp.entities}, new edges ${sp.edges}")
     let rs = forse.core.run_rules()?
     say("rules: ${rs.rules} rules, new findings ${rs.findings}")
+    let nv = forse.core.build_vectors()?
+    say("vectors: ${nv}")
     0u8
 }
 
@@ -447,6 +451,110 @@ priv fn cmd_timeline(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, st
         let ts = forse.core.iso_utc(r.time_ns)
         let sm = forse.core.evtx_summary(r.attrs.clone())
         say("${ts}  ${r.kind}  ${sm}")
+    }
+    0u8
+}
+
+
+@derive(sql.Row)
+priv struct GdNode {
+    id: i64
+    kind: str
+    key: str
+    label: str
+}
+
+@derive(sql.Row)
+priv struct GdEdge {
+    id: i64
+    src: i64
+    dst: i64
+    relation: str
+    hard: i64
+}
+
+priv fn cmd_graph(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sql.Db } fails { std.sys.IoError, std.Malformed, std.json.Bad, sql.Error, CliError } {
+    if argv.len() < 2u64 {
+        fail CliError.Usage
+    }
+    let dir = argv[1u64].clone()
+    let fmt = "json".clone()
+    let i: u64 = 2u64
+    while i < argv.len() {
+        if argv[i] == "--format" && i + 1u64 < argv.len() {
+            fmt = argv[i + 1u64].clone()
+            i += 2u64
+        } else {
+            fail CliError.Usage
+        }
+    }
+    if !(forse.core.manifest_exists(dir)?) {
+        fail CliError.NotACase
+    }
+    forse.core.init_schema()?
+    let nodes = sql"SELECT id, kind, key, label FROM entities ORDER BY id".query_as<GdNode>()?
+    let edges = sql"SELECT id, src, dst, relation, hard FROM edges ORDER BY id".query_as<GdEdge>()?
+    if fmt == "dot" {
+        say("digraph forse {")
+        say("  node [fontname=\"monospace\", fontsize=10];")
+        for n in nodes {
+            let lbl = std.text.replace(std.text.replace(n.label.clone(), "\\", "\\\\"), "\"", "'")
+            say("  n${n.id} [label=\"[${n.kind}] ${lbl}\"];")
+        }
+        for e in edges {
+            let st = if e.hard != 0i64 { "solid" } else { "dashed" }
+            say("  n${e.src} -> n${e.dst} [label=\"${e.relation}\", style=${st}];")
+        }
+        say("}")
+    } else {
+        say("{\"nodes\":[")
+        let first = true
+        for n in nodes {
+            if !first { say(",") }
+            first = false
+            let lbl = forse.core.jstr(n.label.clone())
+            say("{\"id\":${n.id},\"kind\":\"${n.kind}\",\"key\":\"${forse.core.jstr(n.key.clone())}\",\"label\":\"${lbl}\"}")
+        }
+        say("],\"edges\":[")
+        let first2 = true
+        for e in edges {
+            if !first2 { say(",") }
+            first2 = false
+            let hard = if e.hard != 0i64 { "true" } else { "false" }
+            say("{\"id\":${e.id},\"src\":${e.src},\"dst\":${e.dst},\"relation\":\"${e.relation}\",\"hard\":${hard}}")
+        }
+        say("]}")
+    }
+    0u8
+}
+
+@derive(sql.Row)
+priv struct VecRow {
+    id: i64
+    label: str
+    host_id: i64
+    n_ent: i64
+}
+
+priv fn cmd_vectors(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sql.Db } fails { std.sys.IoError, std.Malformed, std.json.Bad, sql.Error, CliError } {
+    if argv.len() < 2u64 {
+        fail CliError.Usage
+    }
+    let dir = argv[1u64].clone()
+    let limit: i64 = 50i64
+    if argv.len() >= 4u64 && argv[2u64] == "--limit" {
+        limit = std.num.parse_i64(argv[3u64].clone()) ?? 50i64
+    }
+    if !(forse.core.manifest_exists(dir)?) {
+        fail CliError.NotACase
+    }
+    forse.core.init_schema()?
+    let rows = sql"SELECT v.id AS id, v.label AS label, v.host_id AS host_id, (SELECT count(*) FROM vector_entities ve WHERE ve.vector_id = v.id) AS n_ent FROM vectors v ORDER BY v.id LIMIT ${limit}".query_as<VecRow>()?
+    if rows.is_empty() {
+        say("no vectors (run: forse analyze <case>)")
+    }
+    for r in rows {
+        say("${r.id}  ${r.label}  entities=${r.n_ent}")
     }
     0u8
 }
