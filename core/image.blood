@@ -1,0 +1,76 @@
+/// Disk image pipeline: MBR partitions -> NTFS -> $MFT -> embedded EVTX extraction and parsing.
+namespace forse.core
+
+/// Extract every `.evtx` file of a Windows disk image (E01) and parse it into facts.
+/// Returns (ntfs_volumes, evtx_files, evtx_facts).
+pub fn ingest_ewf_image(
+    first_segment: str,
+    image_sha: str,
+    host_hint: Option<str>,
+    image_evidence_id: i64,
+) -> (u64, u64, u64) needs { std.sys.Fs, sql.Db } fails { std.sys.IoError, sql.Error, EwfError } {
+    let img = ewf_open(first_segment)?
+    let boot = ewf_read(img, 0u64, 512u64)?
+    let parts = mbr_partitions(boot.view_of())
+    let short = image_sha[0u64..12u64].clone()
+    let vols: u64 = 0u64
+    let files: u64 = 0u64
+    let facts: u64 = 0u64
+    for p in parts {
+        // 0x07 = NTFS/exFAT (NTFS here); skip others for now
+        if p.ptype == 0x07u8 {
+            let part_off = p.lba * 512u64
+            match ntfs_open(img, part_off) {
+                .Some(vol) => {
+                    vols += 1u64
+                    let recs = ntfs_scan(img, vol)?
+                    for r in recs {
+                        if r.name.ends_with(".evtx") && r.size > 0u64 && r.size < 536870912u64 {
+                            // deleted entries have no runs / stale name; require data
+                            if r.runs.len() > 0u64 {
+                                let disp = ntfs_path(recs.clone(), r.rec_no)
+                                let bytes = ntfs_read_file(img, vol, r)?
+                                if bytes.len() > 0u64 {
+                                    let sha = std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+                                    let path_label = "${short}:${disp}"
+                                    if evidence_id_by_sha(sha)? is .None {
+                                        let eid = insert_evidence(
+                                            sha,
+                                            bytes.len().to_i64(),
+                                            path_label,
+                                            "evtx",
+                                            host_hint,
+                                        )?
+                                        let _ = insert_coverage(
+                                            eid,
+                                            "win.ntfs@0.1.0",
+                                            "ok",
+                                            "extracted from ${short} at ${disp}",
+                                        )?
+                                        let (recs_n, nf) = ingest_evtx_bytes(bytes.view_of(), sha, eid)?
+                                        let _ = insert_coverage(
+                                            eid,
+                                            "win.evtx@0.1.0",
+                                            "ok",
+                                            "records=${recs_n} facts=${nf}",
+                                        )?
+                                        files += 1u64
+                                        facts += nf
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    let _ = insert_coverage(
+        image_evidence_id,
+        "win.ntfs@0.1.0",
+        "ok",
+        "ntfs_volumes=${vols} evtx_files=${files} evtx_facts=${facts}",
+    )?
+    (vols, files, facts)
+}

@@ -129,6 +129,8 @@ pub fn ewf_open(first: str) -> EwfImage needs { std.sys.Fs } fails { std.sys.IoE
                 } else if ty == "table" && pos + 76u64 + 24u64 <= fsize {
                     let th = read_at(path, pos + 76u64, 24u64)?
                     let n = rd32(th.view_of(), 0u64)
+                    // table header: n u32 @0, base_offset u64 @8 (added to every entry offset)
+                    let base = rd64(th.view_of(), 8u64)
                     if n > 0u64 && n < 1048576u64 && pos + 76u64 + 24u64 + n * 4u64 <= fsize {
                         let ent = read_at(path, pos + 76u64 + 24u64, n * 4u64)?
                         let ed: [u8] = ent.view_of()
@@ -137,7 +139,7 @@ pub fn ewf_open(first: str) -> EwfImage needs { std.sys.Fs } fails { std.sys.IoE
                             let e = rd32(ed, i * 4u64)
                             chunks.push(EwfChunkRef {
                                 seg: si,
-                                off: e & 0x7fffffffu64,
+                                off: base + (e & 0x7fffffffu64),
                                 compressed: (e & 0x80000000u64) != 0u64,
                             })
                             i += 1u64

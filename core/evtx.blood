@@ -992,7 +992,11 @@ pub fn evtx_fact_attrs(r: EvtxRecord) -> str {
 /// Parse an EVTX file, insert facts into the case, return (records, facts_inserted).
 pub fn ingest_evtx_file(path: str, sha: str, evidence_id: i64) -> (u64, u64) needs { std.sys.Fs, sql.Db } fails { std.sys.IoError, sql.Error } {
     let data = std.sys.Fs.read(path)?
-    let d: [u8] = data.view_of()
+    ingest_evtx_bytes(data.view_of(), sha, evidence_id)?
+}
+
+/// Parse EVTX bytes already in memory, insert facts into the case, return (records, facts_inserted).
+pub fn ingest_evtx_bytes(d: [u8], sha: str, evidence_id: i64) -> (u64, u64) needs { sql.Db } fails { sql.Error } {
     let n = d.len()
     if n < 4096u64 {
         return (0u64, 0u64)
