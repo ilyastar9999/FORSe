@@ -3,7 +3,7 @@ namespace forse.cli
 
 pub const FORSE_VERSION: str = "0.1.0"
 
-const USAGE: str = "usage:\n  forse new <case-dir>\n  forse add <case-dir> <path>... [--host NAME]\n  forse analyze <case-dir>\n  forse status <case-dir>\n  forse facts <case-dir> [--kind KIND] [--limit N]\n  forse entities <case-dir> [--kind KIND] [--limit N]\n  forse edges <case-dir> [--limit N]\n  forse findings <case-dir> [--severity SEV] [--limit N]\n  forse timeline <case-dir> [--limit N] [--kind K] [--since ISO]\n  forse graph <case-dir> [--format json|dot]\n  forse vectors <case-dir> [--limit N]\n  forse version"
+const USAGE: str = "usage:\n  forse new <case-dir>\n  forse add <case-dir> <path>... [--host NAME]\n  forse analyze <case-dir>\n  forse status <case-dir>\n  forse facts <case-dir> [--kind KIND] [--limit N]\n  forse entities <case-dir> [--kind KIND] [--limit N]\n  forse edges <case-dir> [--limit N]\n  forse findings <case-dir> [--severity SEV] [--limit N]\n  forse timeline <case-dir> [--limit N] [--kind K] [--since ISO]\n  forse graph <case-dir> [--format json|dot]\n  forse vectors <case-dir> [--limit N]\n  forse report <case-dir> [-o out.html]\n  forse version"
 
 @derive(Copy, Eq, Show)
 pub enum CliError {
@@ -29,6 +29,7 @@ priv fn dispatch(cmd: str, argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.
         "timeline" => cmd_timeline(argv)?,
         "graph" => cmd_graph(argv)?,
         "vectors" => cmd_vectors(argv)?,
+        "report" => cmd_report(argv)?,
         "version" | "--version" => {
             say("forse ${FORSE_VERSION}")
             0u8
@@ -556,6 +557,36 @@ priv fn cmd_vectors(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     for r in rows {
         say("${r.id}  ${r.label}  entities=${r.n_ent}")
     }
+    0u8
+}
+
+
+priv fn cmd_report(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sql.Db } fails { std.sys.IoError, std.Malformed, std.json.Bad, sql.Error, CliError } {
+    if argv.len() < 2u64 {
+        fail CliError.Usage
+    }
+    let dir = argv[1u64].clone()
+    let out_path: Option<str> = .None
+    let i: u64 = 2u64
+    while i < argv.len() {
+        if argv[i] == "-o" && i + 1u64 < argv.len() {
+            out_path = .Some(argv[i + 1u64].clone())
+            i += 2u64
+        } else {
+            fail CliError.Usage
+        }
+    }
+    if !(forse.core.manifest_exists(dir)?) {
+        fail CliError.NotACase
+    }
+    forse.core.init_schema()?
+    let html = forse.core.report_html()?
+    let target: str = match out_path {
+        .Some(x) => x,
+        .None => std.path.join(dir, "report.html"),
+    }
+    std.sys.write_text(target.clone(), html)?
+    say("report written: ${target} (${html.len()} bytes)")
     0u8
 }
 

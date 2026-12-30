@@ -573,6 +573,13 @@ pub fn analyze_net() -> NormStats needs { sql.Db } fails { sql.Error } {
             if ea_new { n_ent += 1u64 }
             let (eb_id, eb_new) = entity_upsert("Endpoint", key_ip_port(b_ip.clone(), "${b_port}"), .None, "${b_ip}:${b_port}")?
             if eb_new { n_ent += 1u64 }
+            // bare address entities tie the flow to EVTX-side endpoints (logons, 5156, Sysmon 3)
+            let (aa_id, aa_new) = entity_upsert("Endpoint", key_ip(a_ip.clone()), .None, a_ip.clone())?
+            if aa_new { n_ent += 1u64 }
+            if edge_insert(aa_id, ea_id, "has_port", f.id, "norm.net.flow", 1.0f64, true, f.time_ns)? { n_edge += 1u64 }
+            let (ab_id, ab_new) = entity_upsert("Endpoint", key_ip(b_ip.clone()), .None, b_ip.clone())?
+            if ab_new { n_ent += 1u64 }
+            if edge_insert(ab_id, eb_id, "has_port", f.id, "norm.net.flow", 1.0f64, true, f.time_ns)? { n_edge += 1u64 }
             let fkey = "flow:${proto}:${a_ip}:${a_port}:${b_ip}:${b_port}"
             let (fid2, fnew) = entity_upsert("Flow", fkey, .None, "${a_ip}:${a_port} -> ${b_ip}:${b_port} (${pkts} pkts)")?
             if fnew { n_ent += 1u64 }

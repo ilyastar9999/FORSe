@@ -464,6 +464,66 @@ priv fn rule_beacon_like_flow() -> u64 needs { sql.Db } fails { sql.Error } {
     n
 }
 
+priv fn ip_in_flow(attrs_json: str, ip: str) -> bool {
+    let a = attr_field(attrs_json.clone(), "a_ip".clone()) ?? "".clone()
+    let b = attr_field(attrs_json.clone(), "b_ip".clone()) ?? "".clone()
+    a == ip || b == ip
+}
+
+/// Rule: an external-address logon (4624 type 3/10) has matching network flows in a pcap.
+priv fn rule_logon_flow_match() -> u64 needs { sql.Db } fails { sql.Error } {
+    let n: u64 = 0u64
+    let flows = facts_of_kind("net.flow".clone())?
+    for f in facts_of_kind("win.evtx.4624".clone())? {
+        let pairs = pairs_of(f.attrs.clone())
+        let lt = pv(pairs.clone(), "LogonType".clone()) ?? "".clone()
+        if lt != "10" && lt != "3" {
+            continue
+        }
+        let ip = pv(pairs.clone(), "IpAddress".clone()) ?? "".clone()
+        if ip.is_empty() || is_private_ip(ip.clone()) {
+            continue
+        }
+        let mut_hit: Option<i64> = .None
+        let mut_hit_port: u64 = 0u64
+        let mut_best_pkts: i64 = 0i64
+        for fl in flows.clone() {
+            let fproto = attr_i64(fl.attrs.clone(), "proto".clone()) ?? 0i64
+            let fap = attr_i64(fl.attrs.clone(), "a_port".clone()) ?? 0i64
+            let fbp = attr_i64(fl.attrs.clone(), "b_port".clone()) ?? 0i64
+            let fpkts = attr_i64(fl.attrs.clone(), "packets".clone()) ?? 0i64
+            if (fproto == 6i64 || fproto == 17i64) && fap > 0i64 && fbp > 0i64 && ip_in_flow(fl.attrs.clone(), ip.clone()) {
+                if fpkts > mut_best_pkts {
+                    mut_best_pkts = fpkts
+                    mut_hit = .Some(fl.id)
+                    let a_port = (attr_i64(fl.attrs.clone(), "a_port".clone()) ?? 0i64).to_u64()
+                    let b_port = (attr_i64(fl.attrs.clone(), "b_port".clone()) ?? 0i64).to_u64()
+                    // show the service port: the one below the ephemeral range (3389 for RDP)
+                    if a_port > 0u64 && a_port < 49152u64 && b_port >= 49152u64 {
+                        mut_hit_port = a_port
+                    } else if b_port > 0u64 && b_port < 49152u64 && a_port >= 49152u64 {
+                        mut_hit_port = b_port
+                    } else {
+                        mut_hit_port = if a_port < b_port { a_port } else { b_port }
+                    }
+                }
+            }
+        }
+        match mut_hit {
+            .Some(flid) => {
+                let user = pv(pairs.clone(), "TargetUserName".clone()) ?? "?".clone()
+                let title = "Logon ${user} (type ${lt}) from ${ip} matches captured network flow (port ${mut_hit_port})"
+                let fj = "[${f.id},${flid}]"
+                if finding_add("high".clone(), title, "[\"T1021\"]".clone(), "corr.logon_flow_match".clone(), fj, f.time_ns)? {
+                    n += 1u64
+                }
+            },
+            .None => {},
+        }
+    }
+    n
+}
+
 /// Run every correlation rule. Idempotent: existing (rule, title) pairs are skipped.
 pub fn run_rules() -> RuleStats needs { sql.Db } fails { sql.Error } {
     let n: u64 = 0u64
@@ -480,7 +540,8 @@ pub fn run_rules() -> RuleStats needs { sql.Db } fails { sql.Error } {
     n += rule_reg_run_key_suspicious()?
     n += rule_usn_service_link()?
     n += rule_beacon_like_flow()?
-    RuleStats { findings: n, rules: 13u64 }
+    n += rule_logon_flow_match()?
+    RuleStats { findings: n, rules: 14u64 }
 }
 
 test "private ip classifier" {

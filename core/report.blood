@@ -1,0 +1,168 @@
+/// Self-contained HTML report: case summary, findings with evidence links, timeline head.
+namespace forse.core
+
+/// HTML escape.
+pub fn hesc(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '&' {
+            out.push_str("&amp;")
+        } else if c == '<' {
+            out.push_str("&lt;")
+        } else if c == '>' {
+            out.push_str("&gt;")
+        } else if c == '"' {
+            out.push_str("&quot;")
+        } else if c < 0x20u8 {
+            out.push_str(" ")
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+@derive(sql.Row)
+priv struct RFind {
+    id: i64
+    severity: str
+    title: str
+    attack: str
+    rule: str
+    facts: str
+    t_ns: Option<i64>
+}
+
+@derive(sql.Row)
+priv struct RFactRow {
+    id: i64
+    kind: str
+    locator: str
+    plugin: str
+    sha: str
+    evpath: str
+    evformat: str
+}
+
+@derive(sql.Row)
+priv struct REv {
+    format: str
+    size: i64
+    sha256: str
+    path: str
+    host_hint: Option<str>
+    id: i64
+}
+
+@derive(sql.Row)
+priv struct RCount {
+    k: str
+    n: i64
+}
+
+pub fn report_html() -> str needs { sql.Db } fails { sql.Error } {
+    let out = std.bytes.Bytes.new()
+    let c = counts()?
+    let ev = sql"SELECT id, format, size, sha256, path, host_hint FROM evidence ORDER BY id".query_as<REv>()?
+    out.push_str("<!doctype html><html><head><meta charset=\"utf-8\"><title>FORSe report</title><style>")
+    out.push_str("body{font:14px/1.45 -apple-system,Segoe UI,Roboto,sans-serif;margin:24px;color:#1b1f23;background:#fff}")
+    out.push_str("h1{font-size:22px}h2{font-size:16px;margin-top:28px;border-bottom:1px solid #d8dee4;padding-bottom:4px}")
+    out.push_str("table{border-collapse:collapse;width:100%;margin:8px 0}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #eaeef2;vertical-align:top}")
+    out.push_str("th{background:#f6f8fa;font-weight:600}code{font:12px ui-monospace,Menlo,Consolas,monospace;background:#f6f8fa;padding:1px 4px;border-radius:3px}")
+    out.push_str(".sev{display:inline-block;padding:1px 8px;border-radius:10px;color:#fff;font-size:12px;font-weight:600}")
+    out.push_str(".critical{background:#b31d28}.high{background:#d1242f}.medium{background:#b08800}.low{background:#57606a}.info{background:#0969da}")
+    out.push_str("details{margin:6px 0}summary{cursor:pointer}</style></head><body>")
+    out.push_str("<h1>FORSe case report</h1>")
+    out.push_str("<p>evidence <b>${c.evidence}</b> · facts <b>${c.facts}</b> · entities <b>${c.entities}</b> · edges <b>${c.edges}</b> · findings <b>${c.findings}</b></p>")
+
+    // findings
+    out.push_str("<h2>Findings</h2>")
+    let finds = sql"SELECT id, severity, title, attack, rule, facts, t_ns FROM findings ORDER BY id".query_as<RFind>()?
+    if finds.len() == 0u64 {
+        out.push_str("<p>no findings</p>")
+    } else {
+        out.push_str("<table><tr><th>sev</th><th>when (UTC)</th><th>finding</th><th>ATT&amp;CK</th><th>rule</th><th>evidence</th></tr>")
+        for f in finds {
+            let ts = match f.t_ns {
+                .Some(t) => iso_utc(t),
+                .None => "-".clone(),
+            }
+            out.push_str("<tr><td><span class=\"sev ${hesc(f.severity.clone())}\">${hesc(f.severity.clone())}</span></td>")
+            out.push_str("<td><code>${ts}</code></td><td>${hesc(f.title.clone())}</td>")
+            out.push_str("<td><code>${hesc(f.attack.clone())}</code></td><td><code>${hesc(f.rule.clone())}</code></td>")
+            out.push_str("<td>")
+            // linked facts with locators
+            for fid in parse_id_list(f.facts.clone()) {
+                let frows = sql"SELECT f.id AS id, f.kind AS kind, f.locator AS locator, f.plugin AS plugin, e.sha256 AS sha, e.path AS evpath, e.format AS evformat FROM facts f JOIN evidence e ON e.id = f.evidence_id WHERE f.id = ${fid}".query_as<RFactRow>()?
+                for fr in frows {
+                    out.push_str("<div><code>${hesc(fr.kind.clone())}</code> <code>${hesc(fr.locator.clone())}</code><br><span style=\"color:#57606a\">ev:sha256:${hesc(fr.sha[0u64..12u64].clone())}… ${hesc(fr.evpath.clone())}</span></div>")
+                }
+            }
+            out.push_str("</td></tr>")
+        }
+        out.push_str("</table>")
+    }
+
+    // evidence
+    out.push_str("<h2>Evidence</h2><table><tr><th>id</th><th>format</th><th>size</th><th>sha256</th><th>host</th><th>path</th></tr>")
+    for e in ev {
+        let h = e.host_hint ?? "-".clone()
+        let short = e.sha256.clone()
+        let pshort = if e.path.len() > 140u64 { e.path[0u64..140u64].clone() } else { e.path.clone() }
+        out.push_str("<tr><td>${e.id}</td><td>${e.format}</td><td>${e.size}</td><td><code>${short[0u64..16u64]}</code></td><td>${hesc(h)}</td><td>${hesc(pshort)}</td></tr>")
+    }
+    out.push_str("</table>")
+
+    // fact kinds
+    out.push_str("<h2>Facts by kind</h2><table><tr><th>kind</th><th>count</th></tr>")
+    let ks = sql"SELECT kind AS k, count(*) AS n FROM facts GROUP BY kind ORDER BY n DESC LIMIT 40".query_as<RCount>()?
+    for k in ks {
+        out.push_str("<tr><td><code>${hesc(k.k.clone())}</code></td><td>${k.n}</td></tr>")
+    }
+    out.push_str("</table>")
+
+    // entity kinds
+    out.push_str("<h2>Entities by kind</h2><table><tr><th>kind</th><th>count</th></tr>")
+    let ek = sql"SELECT kind AS k, count(*) AS n FROM entities GROUP BY kind ORDER BY n DESC".query_as<RCount>()?
+    for k in ek {
+        out.push_str("<tr><td><code>${hesc(k.k.clone())}</code></td><td>${k.n}</td></tr>")
+    }
+    out.push_str("</table>")
+
+    out.push_str("</body></html>")
+    out.to_str() ?? ""
+}
+
+/// Parse a JSON array of integers `[1,2,3]` into a Vec<i64>.
+priv fn parse_id_list(s: str) -> Vec<i64> {
+    let out: Vec<i64> = Vec.new()
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch >= '0' && ch <= '9' {
+            b.push_byte(ch)
+        } else if ch == '-' {
+            b.push_byte(ch)
+        } else if b.len() > 0u64 {
+            out.push(std.num.parse_i64(b.to_str() ?? "0") ?? 0i64)
+            b.clear()
+        }
+        i += 1u64
+    }
+    if b.len() > 0u64 {
+        out.push(std.num.parse_i64(b.to_str() ?? "0") ?? 0i64)
+    }
+    out
+}
+
+test "report parse_id_list and hesc" {
+    let ids = parse_id_list("[12,7,33]".clone())
+    assert ids.len() == 3u64
+    assert ids[0u64] == 12i64
+    assert ids[2u64] == 33i64
+    assert hesc("<a&b>") == "&lt;a&amp;b&gt;"
+}
