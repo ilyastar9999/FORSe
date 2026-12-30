@@ -645,6 +645,37 @@ priv fn is_ipv4(s: str) -> bool {
     dots == 3u64 && digits > 0u64
 }
 
+
+@derive(sql.Row)
+priv struct PfFact {
+    id: i64
+    attrs: str
+    time_ns: i64
+}
+
+/// Normalize prefetch facts: one File entity per executable, edge to the host (prefetched).
+pub fn analyze_prefetch() -> NormStats needs { sql.Db } fails { sql.Error } {
+    let n_ent: u64 = 0u64
+    let n_edge: u64 = 0u64
+    let n_facts: u64 = 0u64
+    let facts = sql"SELECT id, attrs, COALESCE(time_ns, 0) AS time_ns FROM facts WHERE kind = 'win.prefetch.run' ORDER BY id".query_as<PfFact>()?
+    for f in facts {
+        n_facts += 1u64
+        let hostname = attr_field(f.attrs.clone(), "host".clone()) ?? "unknown".clone()
+        let exe = attr_field(f.attrs.clone(), "exe".clone()) ?? "".clone()
+        if exe.is_empty() {
+            // skip
+        } else {
+            let (host_id, hnew) = entity_upsert("Host", key_host(hostname.clone()), .None, hostname.clone())?
+            if hnew { n_ent += 1u64 }
+            let (fid2, fnew) = entity_upsert("File", key_path(hostname.clone(), exe.clone()), .Some(host_id), exe.clone())?
+            if fnew { n_ent += 1u64 }
+            if edge_insert(fid2, host_id, "prefetched", f.id, "norm.prefetch", 1.0f64, true, f.time_ns)? { n_edge += 1u64 }
+        }
+    }
+    NormStats { entities: n_ent, edges: n_edge, facts_scanned: n_facts }
+}
+
 test "norm keys are canonical" {
     assert canon_logon_id("0x00000000000003e7") == "0x3e7"
     assert canon_logon_id("0X8F3A1") == "0x8f3a1"

@@ -95,6 +95,7 @@ pub fn ingest_image(
     let files: u64 = 0u64
     let facts: u64 = 0u64
     let usn_files: u64 = 0u64
+    let pf_facts: u64 = 0u64
     for p in parts {
         // 0x07 = NTFS/exFAT (NTFS here); skip others for now
         if p.ptype == 0x07u8 {
@@ -137,6 +138,18 @@ pub fn ingest_image(
                                         facts += nf
                                     }
                                 }
+                            }
+                        }
+                    }
+                    // Prefetch files under C:\Windows\Prefetch
+                    for r in recs {
+                        let low = std.text.ascii_lower_str(r.name.clone())
+                        if low.ends_with(".pf") && r.in_use && r.size > 64u64 && r.size < 1048576u64 && r.runs.len() > 0u64 {
+                            let disp = std.text.ascii_lower_str(ntfs_path(recs.clone(), r.rec_no))
+                            if disp.contains("/windows/prefetch/") {
+                                let pb = ntfs_read_file(img, vol, r)?
+                                let nf = ingest_prefetch(pb.view_of(), image_sha.clone(), image_evidence_id, host_hint)?
+                                pf_facts += nf
                             }
                         }
                     }
@@ -190,7 +203,7 @@ pub fn ingest_image(
         image_evidence_id,
         "win.ntfs@0.1.0",
         "ok",
-        "ntfs_volumes=${vols} files_extracted=${files} facts=${facts} usn_files=${usn_files}",
+        "ntfs_volumes=${vols} files_extracted=${files} facts=${facts} usn_files=${usn_files} prefetch=${pf_facts}",
     )?
-    (vols, files, facts + usn_files)
+    (vols, files, facts + usn_files + pf_facts)
 }

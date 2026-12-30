@@ -1,0 +1,222 @@
+/// Microsoft Xpress-Huffman (MS-XCA LZ77+Huffman) decompressor — used by prefetch MAM,
+/// hiberfil, WIM. Ported from the public algorithm description.
+namespace forse.core
+
+pub struct TreeOk {
+    pub ok: bool
+    pub c0: Vec<i32>
+    pub c1: Vec<i32>
+    pub sym: Vec<u16>
+    pub leaf: Vec<u8>
+}
+
+priv fn take16(input: [u8], pos: u64) -> (u64, u64) {
+    let n = input.len()
+    let avail = if pos < n { n - pos } else { 0u64 }
+    if avail == 0u64 {
+        return (0u64, pos)
+    }
+    if avail == 1u64 {
+        return (input[pos].to_u64() << 8u64, pos + 1u64)
+    }
+    let v = input[pos].to_u64() | (input[pos + 1u64].to_u64() << 8u64)
+    (v, pos + 2u64)
+}
+
+/// Build the canonical Huffman decode tree from a 256-byte (512 x 4-bit) length table.
+priv fn build_tree(input: [u8], table_off: u64) -> TreeOk {
+    let c0: Vec<i32> = Vec.new()
+    let c1: Vec<i32> = Vec.new()
+    let sym: Vec<u16> = Vec.new()
+    let leaf: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        c0.push(-1i32)
+        c1.push(-1i32)
+        sym.push(0u16)
+        leaf.push(0u8)
+        i += 1u64
+    }
+    let ok = true
+    let lens: Vec<u8> = Vec.new()
+    let b: u64 = 0u64
+    while b < 256u64 {
+        let byte = input[table_off + b]
+        lens.push(byte & 0x0fu8)
+        lens.push((byte >> 4u8) & 0x0fu8)
+        b += 1u64
+    }
+    let maskv: u64 = 0u64
+    let bits: u64 = 1u64
+    let next_free: u64 = 1u64
+    let length: u64 = 1u64
+    while length <= 15u64 && ok {
+        let s: u64 = 0u64
+        while s < 512u64 && ok {
+            if lens[s].to_u64() == length {
+                let ti = next_free
+                if ti >= 1024u64 {
+                    ok = false
+                } else {
+                    sym[ti] = s.to_u16()
+                    leaf[ti] = 1u8
+                    if length > bits {
+                        maskv = (maskv << (length - bits)) & 0xffffffffu64
+                    }
+                    bits = length
+                    let cur: u64 = 0u64
+                    let free: u64 = ti + 1u64
+                    let bb: u64 = bits
+                    while bb > 1u64 && ok {
+                        bb -= 1u64
+                        let childidx = (maskv >> bb) & 1u64
+                        let nxt: i32 = if childidx == 0u64 { c0[cur] } else { c1[cur] }
+                        if nxt < 0i32 {
+                            if free >= 1024u64 {
+                                ok = false
+                            } else {
+                                leaf[free] = 0u8
+                                if childidx == 0u64 {
+                                    c0[cur] = free.to_i32()
+                                } else {
+                                    c1[cur] = free.to_i32()
+                                }
+                                cur = free
+                                free += 1u64
+                            }
+                        } else {
+                            cur = nxt.to_u64()
+                        }
+                    }
+                    if ok {
+                        let lastb = maskv & 1u64
+                        if lastb == 0u64 {
+                            c0[cur] = ti.to_i32()
+                        } else {
+                            c1[cur] = ti.to_i32()
+                        }
+                        next_free = free
+                        maskv = (maskv + 1u64) & 0xffffffffu64
+                    }
+                }
+            }
+            s += 1u64
+        }
+        length += 1u64
+    }
+    TreeOk { ok, c0, c1, sym, leaf }
+}
+
+/// Decompress an Xpress-Huffman stream into at most `out_size` bytes.
+pub fn xpress_decompress(input: [u8], out_size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let n = input.len()
+    let pos: u64 = 0u64
+    let stop = false
+    while !stop && pos < n && out.len() < out_size {
+        if pos + 256u64 > n {
+            stop = true
+        } else {
+            let t = build_tree(input, pos)
+            if !t.ok {
+                stop = true
+            } else {
+                let c0 = t.c0.clone()
+                let c1 = t.c1.clone()
+                let sym = t.sym.clone()
+                let leaf = t.leaf.clone()
+                pos += 256u64
+                // init bit window: two 16-bit words, first is high half
+                let (v1, p1) = take16(input, pos)
+                let (v2, p2) = take16(input, p1)
+                let maskv: u64 = ((v1 << 16u64) + v2) & 0xffffffffu64
+                let nbits: i64 = 32i64
+                pos = p2
+                let produced: u64 = 0u64
+                let block_done = false
+                while !block_done && produced < 65536u64 && pos < n && out.len() < out_size {
+                    // decode one symbol walking the tree
+                    let node: u64 = 0u64
+                    let walking = true
+                    while walking && leaf[node] == 0u8 {
+                        let bit = if nbits > 0i64 { (maskv >> 31u64) & 1u64 } else { 0u64 }
+                        // skip 1 bit
+                        maskv = (maskv << 1u64) & 0xffffffffu64
+                        nbits -= 1i64
+                        if nbits < 16i64 {
+                            let (v, np) = take16(input, pos)
+                            pos = np
+                            maskv = (maskv + (v << (16i64 - nbits).to_u64())) & 0xffffffffu64
+                            nbits += 16i64
+                        }
+                        let next: i32 = if bit == 0u64 { c0[node] } else { c1[node] }
+                        if next < 0i32 {
+                            walking = false
+                            block_done = true
+                        } else {
+                            node = next.to_u64()
+                        }
+                    }
+                    if !block_done {
+                        let symbol = sym[node].to_u64()
+                        if symbol < 256u64 {
+                            out.push_byte(symbol.to_u8())
+                            produced += 1u64
+                        } else {
+                            let s = symbol - 256u64
+                            let ob = s >> 4u64
+                            let lookup = if ob == 0u64 {
+                                0u64
+                            } else {
+                                (maskv >> (32u64 - ob)) & ((1u64 << ob) - 1u64)
+                            }
+                            let offset = (1u64 << ob) + lookup
+                            let mut_length: u64 = s & 0x0fu64
+                            if mut_length == 15u64 {
+                                let bbyte = if pos < n { input[pos].to_u64() } else { 0u64 }
+                                pos += 1u64
+                                mut_length = bbyte + 15u64
+                                if mut_length == 270u64 {
+                                    let (v, np) = take16(input, pos)
+                                    pos = np
+                                    mut_length = v
+                                }
+                            }
+                            let length = mut_length + 3u64
+                            // consume `ob` offset bits
+                            if ob > 0u64 {
+                                maskv = (maskv << ob) & 0xffffffffu64
+                                nbits -= ob.to_i64()
+                                while nbits < 16i64 {
+                                    let (v, np) = take16(input, pos)
+                                    pos = np
+                                    maskv = (maskv + (v << (16i64 - nbits).to_u64())) & 0xffffffffu64
+                                    nbits += 16i64
+                                }
+                            }
+                            if offset == 0u64 || offset > out.len() {
+                                block_done = true
+                                stop = true
+                            } else {
+                                let mut_rem = length
+                                while mut_rem > 0u64 {
+                                    let from = out.len() - offset
+                                    let m = if mut_rem < offset { mut_rem } else { offset }
+                                    let k: u64 = 0u64
+                                    while k < m {
+                                        let bv = out[from + k]
+                                        out.push_byte(bv)
+                                        k += 1u64
+                                    }
+                                    mut_rem -= m
+                                }
+                                produced += length
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}

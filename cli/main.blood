@@ -149,6 +149,11 @@ priv fn cmd_add(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
                 }
                 let _ = forse.core.insert_coverage(eid, "net.pcap@0.1.0", "ok", "flows=${r.0} flow_facts=${r.1} dns=${r.2}")?
                 say("pcap: flows ${r.0}, flow facts ${r.1}, dns facts ${r.2}")
+            } else if det.format is forse.core.Format.Prefetch {
+                let bytes = std.sys.Fs.read(f)?
+                let nf = forse.core.ingest_prefetch(bytes.view_of(), sha, eid, host)?
+                let _ = forse.core.insert_coverage(eid, "win.prefetch@0.1.0", "ok", "facts=${nf}")?
+                say("prefetch: facts ${nf}")
             } else if det.format is forse.core.Format.RegistryHive {
                 let bytes = std.sys.Fs.read(f)?
                 let (hkind, nf) = forse.core.ingest_hive(bytes.view_of(), sha, eid, host)?
@@ -274,6 +279,8 @@ priv fn cmd_analyze(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     say("analyze: usn facts ${su.facts_scanned}, new entities ${su.entities}, new edges ${su.edges}")
     let sn = forse.core.analyze_net()?
     say("analyze: net facts ${sn.facts_scanned}, new entities ${sn.entities}, new edges ${sn.edges}")
+    let sp = forse.core.analyze_prefetch()?
+    say("analyze: prefetch facts ${sp.facts_scanned}, new entities ${sp.entities}, new edges ${sp.edges}")
     let rs = forse.core.run_rules()?
     say("rules: ${rs.rules} rules, new findings ${rs.findings}")
     0u8
