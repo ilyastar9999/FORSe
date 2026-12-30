@@ -159,7 +159,7 @@ priv fn ext_format(ext: str) -> Option<Format> {
 /// Detect the format of a file: signature first, then extension.
 priv fn read_head(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
     let st = std.sys.Fs.stat(path)?
-    let want: u64 = if st.len < 128u64 { st.len } else { 128u64 }
+    let want: u64 = if st.len < 512u64 { st.len } else { 512u64 }
     if want == 0u64 {
         return Vec.new()
     }

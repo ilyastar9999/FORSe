@@ -1,0 +1,99 @@
+# Lab round 1 — Windows 10 VM 9310 «forse-lab» (2026-12-30)
+
+First end-to-end run of the FORSe pipeline on a freshly attacked lab VM: arm → snapshot →
+scenario → collect → `forse add/analyze` → compare with expectations.
+
+## Setup
+
+- VM 9310 (clone of template 8713 `win10`), Windows 10 Pro 19045, host `DESKTOP-MHO83TM`,
+  10.10.10.187, account `user`/`user` (admin), OpenSSH. 4 GB RAM, 60 GB disk (22 GB used).
+- Sensors (arm.ps1 + reboot → snapshot `armed2`): 4688 + cmdline, PowerShell script-block
+  logging, TaskScheduler/Operational enabled, Sysmon64 with SwiftOnSecurity config.
+- Scenario (scenario.ps1): account `svc_backup` + Administrators, payload drop
+  `C:\ProgramData\Temp\Support\`, certutil download (failed: Defender/URL), service
+  `SupportSvc`→run.bat, HKCU Run key `SupportSync`, scheduled task `\Microsoft\Windows\UpdateCheck`,
+  TCP connect to 10.10.10.254:7070, 3× `net use` wrong password, `reg save HKLM\SAM|SYSTEM`.
+- Collect: EVTX set (Security, System, Application, PowerShell, TaskScheduler, Sysmon) +
+  Prefetch + drop dir + script (`artifacts.zip`); WinPmem memory dump (6.4 GB); pcap on
+  `vmbr1`; disk image (raw copy on node).
+
+## Results of `forse add` + `forse analyze` on the EVTX set
+
+11 426 facts, 1 814 entities, 4 585 edges, **10 findings** (9 rules):
+
+| finding | severity | rule | expected? |
+|---|---|---|---|
+| Account created: `svc_backup` | medium | corr.account_created | yes (4720 @ 10:45:44) |
+| Local privileged group add: member `…-1002` → Администраторы (S-1-5-32-544) | high | corr.local_admin_add | yes (4732) |
+| Service from user-writable path: Support Service (`…\ProgramData\Temp\Support\run.bat`) | high | corr.service_user_path | yes (7045) |
+| Scheduled task registered: `\Microsoft\Windows\UpdateCheck` | medium | corr.task_created | yes (TaskScheduler 106) |
+| Failed logon burst for user: 7 attempts | medium | corr.bruteforce | partial (SSH 4625 type 8; the 3 `net use` failures produced no 4625) |
+| Account created: WDAGUtilityAccount / defaultuser0 / user | medium | corr.account_created | background (image build, 2026-11-06) |
+| Local admin add `…-1000`, `…-1001` | high | corr.local_admin_add | background (image build) |
+
+## Gaps found and fixed in this round
+
+1. **EVTX chunk scan**: the header field "number of chunks" (u16 @42) is stale after the log
+   grows (17 vs 55 real chunks) — parser was reading only the first 17 chunks and losing all
+   events newer than 10:42. Fix: scan `(size-4096)/65536` chunks; bad-magic chunks are skipped.
+   Effect: 2 850 → 11 426 facts.
+2. **EventData values carry a trailing NUL** (`svc_backup\0`) in substitution strings; JSON
+   escaping turned it into a space (`"svc_backup "`). Fix: `clean_str()` trims control bytes on
+   both ends.
+3. **service_user_path false positives**: Defender platform/definition services live under
+   `C:\ProgramData\Microsoft\Windows Defender\…`, and WinPmem registers a temp driver
+   `…\AppData\Local\Temp\pme*.tmp` — whitelisted.
+4. **New rules**: `corr.local_admin_add` (4732, by well-known SID S-1-5-32-544 etc., since group
+   names are localized) and `corr.task_created` (TaskScheduler 106, skip known updater tasks).
+5. **Event log copy is racy**: Copy-Item of a live Security.evtx gave a file that still lacked
+   the newest records; the service flushes lazily. Re-copy later (or stop EventLog) — the final
+   copy had all events. Collected after a pause; verified via Get-WinEvent -Path.
+6. **Security.evtx without 4688 baseline**: 4688 events and cmdline only appeared after
+   arming — expected.
+7. **Sysmon 3 did not record the 7070 connection** (only sshd→22 and a rundll32→443); the
+   connection is visible in the pcap: `10.10.10.187:49701 → 10.10.10.254:7070`, 7 bytes
+   payload. (Sensor coverage gap, noted for the pcap parser.)
+
+## Not yet covered by the pipeline
+
+- Registry hives (SYSTEM/SOFTWARE/SAM/NTUSER.DAT) — need a regf parser; Run key evidence exists
+  only on disk (Sysmon 13 had no entry for HKCU Run in this config run — 1729 Sysmon 13 events
+  present, none for SupportSync).
+- Prefetch, USN journal: parsers pending (USN would give file-create timestamps for the drop).
+- Memory dump: collected (winpmem), no memory parser yet.
+- pcap: collected, no pcap parser yet.
+- 106 task creation: for 4698 no audit event (Other Object Access not enabled), rule uses 106.
+- `net use` bad logons: no 4625 generated → bruteforce rule fired on SSH 4625 instead.
+
+
+## Whole-disk run (raw copy on the node)
+
+Because the Wi-Fi ssh pipe to the node is ~1 MB/s, the 60 GB VM disk was copied on the node
+itself (`lvcreate -V 60G -T pve/data -n forse-raw` + ext4 + `dd if=/dev/pve/vm-9310-disk-0
+conv=sparse` → 24 GB on disk) and FORSe ran there (`/tmp/forse` runs on Debian glibc 2.41).
+
+```
+/tmp/forse add lab4.forse /mnt/forse-raw/disk.raw --host DESKTOP-MHO83TM
+  image: ntfs volumes 2, embedded evtx 189, facts 80233          (52.9 s incl. sha256 of 60 GB)
+/tmp/forse analyze lab4.forse
+  facts scanned 80233, new entities 1941, new edges 4895
+  rules: 9 rules, new findings 11
+```
+
+Findings from the image match the EVTX-only run (account svc_backup, local admin add ×3,
+SupportSvc service, UpdateCheck task, bruteforce, log-cleared 1102 ×53 aggregated, plus
+background image-build accounts).
+
+Pipeline fixes found by this run:
+- `detect_path` read only 128 bytes → MBR disk seen as `unknown`. Now reads 512 bytes and
+  `Format.RawDisk` (`how: "mbr"`); `ingest_raw_image` reads via `ewf_open_raw` (fake EwfImage
+  chunk table over the raw file).
+- `forse` raw support: detected by MBR 0x55AA + partition entries; NTFS volumes 2; 189 evtx
+  extracted and parsed; 80 233 facts.
+
+## Open items
+
+- Memory dump: 6.4 GB winpmem dump was made on the VM, but the compressed transfer to the
+  workstation stalled at ~1 GB (Wi-Fi); to be finished/parsed later (no memory parser yet).
+- Registry hives (SAM/SYSTEM saves exist in `C:\ProgramData\Temp\Support`), Prefetch, USN,
+  pcap parser — not implemented yet.
