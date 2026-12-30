@@ -1,0 +1,403 @@
+/// Normalization: EVTX facts -> entities (host, user, logon session, process, service,
+/// endpoint) and hard edges between them.
+namespace forse.core
+
+@derive(Copy, Show)
+pub struct NormStats {
+    pub entities: u64
+    pub edges: u64,
+    pub facts_scanned: u64,
+}
+
+priv struct Pair {
+    pub n: str
+    pub v: str
+}
+
+@derive(sql.Row)
+priv struct EvtxFact {
+    id: i64
+    kind: str
+    attrs: str
+    time_ns: i64
+}
+
+pub fn key_host(name: str) -> str {
+    "host:${std.text.ascii_lower_str(name.trim().clone())}"
+}
+
+pub fn key_sid(sid: str) -> str {
+    "sid:${sid}"
+}
+
+pub fn key_acct(host: str, acct: str) -> str {
+    "acct:${std.text.ascii_lower_str(host.trim().clone())}:${std.text.ascii_lower_str(acct.trim().clone())}"
+}
+
+pub fn key_logon(host: str, logon_id: str, logon_type: str) -> str {
+    "logon:${std.text.ascii_lower_str(host.trim().clone())}:${logon_id}:${logon_type}"
+}
+
+pub fn key_proc(host: str, pid: str, start_ns: i64) -> str {
+    "proc:${std.text.ascii_lower_str(host)}:${pid}:${start_ns}"
+}
+
+pub fn key_svc(host: str, name: str) -> str {
+    "svc:${std.text.ascii_lower_str(host)}:${std.text.ascii_lower_str(name)}"
+}
+
+pub fn key_path(host: str, p: str) -> str {
+    let src = p.trim().clone()
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < src.len() {
+        let c = src.byte(i)
+        if c == '\\' {
+            b.push_byte('/')
+        } else {
+            b.push_byte(std.text.ascii_lower(c))
+        }
+        i += 1u64
+    }
+    let norm = b.to_str() ?? ""
+    "path:${std.text.ascii_lower_str(host)}:${norm}"
+}
+
+pub fn key_ip(addr: str) -> str {
+    "ip:${addr}"
+}
+
+pub fn key_ip_port(addr: str, port: str) -> str {
+    "ip:${addr}:${port}"
+}
+
+priv fn hex_to_u64(s: str) -> Option<u64> {
+    let t = s.trim()
+    let body = if t.starts_with("0x") || t.starts_with("0X") {
+        t[2u64..].clone()
+    } else {
+        t.clone()
+    }
+    if body.is_empty() || body.len() > 16u64 {
+        return .None
+    }
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < body.len() {
+        let c = body.byte(i)
+        let d: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a').to_u64() + 10u64
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A').to_u64() + 10u64
+        } else {
+            return .None
+        }
+        v = (v << 4u64) | d
+        i += 1u64
+    }
+    .Some(v)
+}
+
+/// Canonical lowercase hex logon id: `0x3e7` for `0x00000000000003e7`.
+priv fn canon_logon_id(s: str) -> str {
+    match hex_to_u64(s) {
+        .Some(v) => "0x${hex_u64(v)}",
+        .None => std.text.ascii_lower_str(s.trim()),
+    }
+}
+
+pub fn entity_upsert(kind: str, key: str, host_id: Option<i64>, label: str) -> (i64, bool) needs { sql.Db } fails { sql.Error } {
+    match sql"SELECT id FROM entities WHERE key = ${key}".scalar_opt<i64>()? {
+        .Some(id) => (id, false),
+        .None => {
+            if host_id is .Some(h) {
+                let _ = sql"INSERT INTO entities (kind, key, host, label, attrs) VALUES (${kind}, ${key}, ${h}, ${label}, '{}')".exec()?
+            } else {
+                let _ = sql"INSERT INTO entities (kind, key, label, attrs) VALUES (${kind}, ${key}, ${label}, '{}')".exec()?
+            }
+            let nid = sql"SELECT id FROM entities WHERE key = ${key}".scalar<i64>()?
+            (nid, true)
+        },
+    }
+}
+
+/// Insert an edge unless the same (src, dst, relation) exists. Returns true when added.
+pub fn edge_insert(src: i64, dst: i64, relation: str, support: i64, rule: str, confidence: f64, hard: bool, t_ns: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let ex = sql"SELECT count(*) FROM edges WHERE src = ${src} AND dst = ${dst} AND relation = ${relation}".scalar<i64>()?
+    if ex > 0i64 {
+        return false
+    }
+    let h: i64 = if hard { 1i64 } else { 0i64 }
+    let sup = "[${support}]"
+    let _ = sql"INSERT INTO edges (src, dst, relation, support, rule, confidence, hard, t_ns) VALUES (${src}, ${dst}, ${relation}, ${sup}, ${rule}, ${confidence}, ${h}, ${t_ns})".exec()?
+    true
+}
+
+/// Decode the `data` array of an attrs JSON into (name, value) pairs.
+priv fn pairs_of(attrs_json: str) -> Vec<Pair> {
+    let out: Vec<Pair> = Vec.new()
+    let bytes = std.bytes.of_str(attrs_json)
+    let c = std.json.Cursor.new(bytes.view_of())
+    try {
+        let it = c.field("data")?
+        while it.next_elem()? is .Some(el) {
+            let n = el.opt_str("n")? ?? ""
+            let v = el.opt_str("v")? ?? ""
+            out.push(Pair { n: n.clone(), v: v.clone() })
+        }
+    } catch {
+        _ => {},
+    }
+    out
+}
+
+priv fn attr_field(attrs_json: str, key: str) -> Option<str> {
+    let bytes = std.bytes.of_str(attrs_json)
+    let c = std.json.Cursor.new(bytes.view_of())
+    try {
+        match c.opt_str(key)? {
+            .Some(v) => {
+                let t = v.trim().clone()
+                if t.is_empty() { .None } else { .Some(t) }
+            },
+            .None => .None,
+        }
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn pv(pairs: Vec<Pair>, name: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        if pairs[i].n == name {
+            let v = pairs[i].v.clone()
+            let t = v.trim().clone()
+            if t.is_empty() || t == "-" {
+                return .None
+            }
+            return .Some(t)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Text after the last `\` (or the whole string when there is none).
+priv fn leaf(path: str) -> str {
+    let p = path.clone()
+    match std.bytes.rfind_byte(p, '\\') {
+        .Some(ix) => p[ix + 1u64..p.len()].clone(),
+        .None => p,
+    }
+}
+
+/// User entity from a Windows account name (`DOMAIN\user` or plain `user`) + optional SID.
+priv fn user_entity(host: str, host_id: i64, pairs: Vec<Pair>, sid_field: str, user_field: str, domain_field: str) -> (i64, Option<i64>, bool) needs { sql.Db } fails { sql.Error } {
+    let .Some(uname) = pv(pairs.clone(), user_field.clone()) else { return (0i64, .None, false) }
+    let sid_opt = pv(pairs.clone(), sid_field)
+    let dom_opt = pv(pairs.clone(), domain_field)
+    let full: str = if dom_opt is .Some(d) {
+        "${d}\\${uname}"
+    } else {
+        uname.clone()
+    }
+    if sid_opt is .Some(sid) {
+        if sid != "S-1-0-0" && sid != "S-1-5-18" {
+            let (id, neu) = entity_upsert("User", key_sid(sid.clone()), .None, full.clone())?
+            return (id, .Some(id), neu)
+        }
+    }
+    let (id, neu) = entity_upsert("User", key_acct(host, full), .None, full)?
+    (id, .Some(id), neu)
+}
+
+/// Normalize all EVTX facts of the case into entities and edges.
+pub fn analyze_evtx() -> NormStats needs { sql.Db } fails { sql.Error } {
+    let facts = sql"SELECT id, kind, attrs, COALESCE(time_ns, 0) AS time_ns FROM facts WHERE kind LIKE 'win.evtx.%' ORDER BY id".query_as<EvtxFact>()?
+    let n_ent: u64 = 0u64
+    let n_edge: u64 = 0u64
+    let n_facts: u64 = 0u64
+    for f in facts {
+        n_facts += 1u64
+        let kind = f.kind.clone()
+        let attrs = f.attrs.clone()
+        let eid_txt = kind[9u64..kind.len()].clone()
+        let event_id = std.num.parse_i64(eid_txt) ?? 0i64
+        let computer = attr_field(attrs.clone(), "computer") ?? "unknown".clone()
+        let tns = f.time_ns
+        let fid = f.id
+        let (host_id, hnew) = entity_upsert("Host", key_host(computer.clone()), .None, computer.clone())?
+        if hnew { n_ent += 1u64 }
+        if event_id == 0i64 { continue }
+        let pairs = pairs_of(attrs.clone())
+        if pairs.is_empty() { continue }
+
+        if event_id == 4624i64 {
+            // successful logon
+            let (uid, uopt, unew) = user_entity(computer.clone(), host_id, pairs.clone(), "TargetUserSid".clone(), "TargetUserName".clone(), "TargetDomainName".clone())?
+            if unew { n_ent += 1u64 }
+            if uopt is .Some(uidv) {
+                let ltype = pv(pairs.clone(), "LogonType".clone()) ?? "".clone()
+                let lid = match pv(pairs.clone(), "TargetLogonId".clone()) {
+                    .Some(l) => canon_logon_id(l),
+                    .None => "0x0".clone(),
+                }
+                let (lid_id, lnew) = entity_upsert("LogonSession", key_logon(computer.clone(), lid.clone(), ltype.clone()), .Some(host_id), "type=${ltype} ${lid}")?
+                if lnew { n_ent += 1u64 }
+                if edge_insert(uidv, lid_id, "logon", fid, "norm.evtx.4624", 1.0f64, true, tns)? { n_edge += 1u64 }
+                if edge_insert(lid_id, host_id, "session_on", fid, "norm.evtx.4624", 1.0f64, true, tns)? { n_edge += 1u64 }
+                if pv(pairs.clone(), "IpAddress".clone()) is .Some(ip) {
+                    if ip != "127.0.0.1" && ip != "::1" {
+                        let (ip_id, ipnew) = entity_upsert("Endpoint", key_ip(ip.clone()), .None, ip.clone())?
+                        if ipnew { n_ent += 1u64 }
+                        if edge_insert(lid_id, ip_id, "from_ip", fid, "norm.evtx.4624", 1.0f64, true, tns)? { n_edge += 1u64 }
+                    }
+                }
+            }
+            let _ = uid
+        } else if event_id == 4625i64 {
+            // failed logon
+            let (_, uopt, unew) = user_entity(computer.clone(), host_id, pairs.clone(), "TargetUserSid".clone(), "TargetUserName".clone(), "TargetDomainName".clone())?
+            if unew { n_ent += 1u64 }
+            if uopt is .Some(uidv) {
+                if pv(pairs.clone(), "IpAddress".clone()) is .Some(ip) {
+                    if ip != "127.0.0.1" && ip != "::1" && ip != "-" {
+                        let (ip_id, ipnew) = entity_upsert("Endpoint", key_ip(ip.clone()), .None, ip.clone())?
+                        if ipnew { n_ent += 1u64 }
+                        if edge_insert(ip_id, uidv, "logon_failed", fid, "norm.evtx.4625", 1.0f64, true, tns)? { n_edge += 1u64 }
+                    }
+                }
+            }
+        } else if event_id == 4688i64 {
+            // process creation (Security)
+            if pv(pairs.clone(), "NewProcessName".clone()) is .Some(img) {
+                let pid = pv(pairs.clone(), "NewProcessId".clone()) ?? "0".clone()
+                let (pid_id, pnew) = entity_upsert("Process", key_proc(computer.clone(), pid.clone(), tns), .Some(host_id), leaf(img.clone()))?
+                if pnew { n_ent += 1u64 }
+                let (file_id, fnew) = entity_upsert("File", key_path(computer.clone(), img.clone()), .Some(host_id), leaf(img.clone()))?
+                if fnew { n_ent += 1u64 }
+                if edge_insert(pid_id, file_id, "image", fid, "norm.evtx.4688", 1.0f64, true, tns)? { n_edge += 1u64 }
+                if edge_insert(pid_id, host_id, "ran_on", fid, "norm.evtx.4688", 1.0f64, true, tns)? { n_edge += 1u64 }
+                if pv(pairs.clone(), "SubjectLogonId".clone()) is .Some(lidr) {
+                    let ltype = "?".clone()
+                    let (log_id, lognew) = entity_upsert("LogonSession", key_logon(computer.clone(), canon_logon_id(lidr), ltype), .Some(host_id), "session")?
+                    if lognew { n_ent += 1u64 }
+                    if edge_insert(pid_id, log_id, "in_session", fid, "norm.evtx.4688", 0.9f64, false, tns)? { n_edge += 1u64 }
+                }
+            }
+        } else if event_id == 1i64 && (attr_field(attrs.clone(), "channel") ?? "").contains("Sysmon") {
+            // Sysmon process creation
+            if pv(pairs.clone(), "Image".clone()) is .Some(img) {
+                let pid = pv(pairs.clone(), "ProcessId".clone()) ?? "0".clone()
+                let pguid = pv(pairs.clone(), "ProcessGuid".clone())
+                let child_id: i64 = if pguid is .Some(g) {
+                    let (id, neu) = entity_upsert("Process", "procguid:${std.text.ascii_lower_str(g)}", .Some(host_id), leaf(img.clone()))?
+                    if neu { n_ent += 1u64 }
+                    id
+                } else {
+                    let (id, neu) = entity_upsert("Process", key_proc(computer.clone(), pid.clone(), tns), .Some(host_id), leaf(img.clone()))?
+                    if neu { n_ent += 1u64 }
+                    id
+                }
+                if edge_insert(child_id, host_id, "ran_on", fid, "norm.sysmon.1", 1.0f64, true, tns)? { n_edge += 1u64 }
+                if pv(pairs.clone(), "ParentProcessGuid".clone()) is .Some(pg) {
+                    let pimg = pv(pairs.clone(), "ParentImage".clone()) ?? "parent".clone()
+                    let (par_id, pnew2) = entity_upsert("Process", "procguid:${std.text.ascii_lower_str(pg)}", .Some(host_id), leaf(pimg.clone()))?
+                    if pnew2 { n_ent += 1u64 }
+                    if edge_insert(par_id, child_id, "spawned", fid, "norm.sysmon.1", 1.0f64, true, tns)? { n_edge += 1u64 }
+                    let _ = pimg
+                }
+                if pv(pairs.clone(), "CommandLine".clone()) is .Some(_cl) {
+                    // command line stays in the fact; nothing to add to the graph yet
+                }
+                if pv(pairs.clone(), "LogonId".clone()) is .Some(lidr) {
+                    let (log_id, lognew) = entity_upsert("LogonSession", key_logon(computer.clone(), canon_logon_id(lidr), "?".clone()), .Some(host_id), "session")?
+                    if lognew { n_ent += 1u64 }
+                    if edge_insert(child_id, log_id, "in_session", fid, "norm.sysmon.1", 0.8f64, false, tns)? { n_edge += 1u64 }
+                }
+            }
+        } else if event_id == 3i64 && (attr_field(attrs.clone(), "channel") ?? "").contains("Sysmon") {
+            // Sysmon network connection
+            if pv(pairs.clone(), "DestinationIp".clone()) is .Some(dip) {
+                let dport = pv(pairs.clone(), "DestinationPort".clone()) ?? "0".clone()
+                let (ep_id, enew) = entity_upsert("Endpoint", key_ip_port(dip.clone(), dport.clone()), .None, "${dip}:${dport}")?
+                if enew { n_ent += 1u64 }
+                let pguid = pv(pairs.clone(), "ProcessGuid".clone())
+                if pguid is .Some(g) {
+                    let img = pv(pairs.clone(), "Image".clone()) ?? "".clone()
+                    let (proc_id, pnew) = entity_upsert("Process", "procguid:${std.text.ascii_lower_str(g)}", .Some(host_id), leaf(img.clone()))?
+                    if pnew { n_ent += 1u64 }
+                    if edge_insert(proc_id, ep_id, "connected", fid, "norm.sysmon.3", 1.0f64, true, tns)? { n_edge += 1u64 }
+                } else {
+                    if edge_insert(ep_id, host_id, "traffic_on", fid, "norm.sysmon.3", 0.6f64, false, tns)? { n_edge += 1u64 }
+                }
+            }
+        } else if event_id == 7045i64 {
+            // service installed
+            if pv(pairs.clone(), "ServiceName".clone()) is .Some(sname) {
+                let (svc_id, snew) = entity_upsert("Service", key_svc(computer.clone(), sname.clone()), .Some(host_id), sname.clone())?
+                if snew { n_ent += 1u64 }
+                if pv(pairs.clone(), "ImagePath".clone()) is .Some(ipath) {
+                    let (file_id, fnew) = entity_upsert("File", key_path(computer.clone(), ipath.clone()), .Some(host_id), leaf(ipath.clone()))?
+                    if fnew { n_ent += 1u64 }
+                    if edge_insert(svc_id, file_id, "service_image", fid, "norm.evtx.7045", 1.0f64, true, tns)? { n_edge += 1u64 }
+                }
+                if edge_insert(svc_id, host_id, "installed_on", fid, "norm.evtx.7045", 1.0f64, true, tns)? { n_edge += 1u64 }
+            }
+        } else if event_id == 4697i64 {
+            // service installed (audit)
+            if pv(pairs.clone(), "ServiceName".clone()) is .Some(sname) {
+                let (svc_id, snew) = entity_upsert("Service", key_svc(computer.clone(), sname.clone()), .Some(host_id), sname.clone())?
+                if snew { n_ent += 1u64 }
+                if pv(pairs.clone(), "ServiceFileName".clone()) is .Some(ipath) {
+                    let (file_id, fnew) = entity_upsert("File", key_path(computer.clone(), ipath.clone()), .Some(host_id), leaf(ipath.clone()))?
+                    if fnew { n_ent += 1u64 }
+                    if edge_insert(svc_id, file_id, "service_image", fid, "norm.evtx.4697", 1.0f64, true, tns)? { n_edge += 1u64 }
+                }
+                if edge_insert(svc_id, host_id, "installed_on", fid, "norm.evtx.4697", 1.0f64, true, tns)? { n_edge += 1u64 }
+            }
+        } else if event_id == 5156i64 {
+            // WFP connection
+            if pv(pairs.clone(), "DestAddress".clone()) is .Some(dip) {
+                let dport = pv(pairs.clone(), "DestPort".clone()) ?? "0".clone()
+                let (ep_id, enew) = entity_upsert("Endpoint", key_ip_port(dip.clone(), dport.clone()), .None, "${dip}:${dport}")?
+                if enew { n_ent += 1u64 }
+                if edge_insert(ep_id, host_id, "traffic_on", fid, "norm.evtx.5156", 0.6f64, false, tns)? { n_edge += 1u64 }
+            }
+        } else if event_id == 4698i64 {
+            // scheduled task created
+            if pv(pairs.clone(), "TaskName".clone()) is .Some(tname) {
+                let (task_id, tnew) = entity_upsert("Task", "task:${std.text.ascii_lower_str(computer.clone())}:${std.text.ascii_lower_str(tname.clone())}", .Some(host_id), tname.clone())?
+                if tnew { n_ent += 1u64 }
+                if edge_insert(task_id, host_id, "installed_on", fid, "norm.evtx.4698", 1.0f64, true, tns)? { n_edge += 1u64 }
+            }
+        } else if event_id == 5140i64 || event_id == 5145i64 {
+            // network share access
+            if pv(pairs.clone(), "ShareName".clone()) is .Some(share) {
+                if pv(pairs.clone(), "IpAddress".clone()) is .Some(ip) {
+                    if ip != "-" && ip != "127.0.0.1" {
+                        let (ip_id, ipnew) = entity_upsert("Endpoint", key_ip(ip.clone()), .None, ip.clone())?
+                        if ipnew { n_ent += 1u64 }
+                        if edge_insert(ip_id, host_id, "share_access", fid, "norm.evtx.5140", 0.9f64, false, tns)? { n_edge += 1u64 }
+                        let _ = share
+                    }
+                }
+            }
+        }
+    }
+    NormStats { entities: n_ent, edges: n_edge, facts_scanned: n_facts }
+}
+
+test "norm keys are canonical" {
+    assert canon_logon_id("0x00000000000003e7") == "0x3e7"
+    assert canon_logon_id("0X8F3A1") == "0x8f3a1"
+    assert key_host(" DC01.C137.Local ") == "host:dc01.c137.local"
+    assert key_logon("DC01", "0x8f3a1", "10") == "logon:dc01:0x8f3a1:10"
+    assert key_path("DC01", "C:\\Windows\\System32\\cmd.exe") == "path:dc01:c:/windows/system32/cmd.exe"
+    assert key_proc("DC01", "4832", 1i64) == "proc:dc01:4832:1"
+    assert key_ip_port("194.36.28.117", "7070") == "ip:194.36.28.117:7070"
+    assert key_svc("DC01", "SupportSvc") == "svc:dc01:supportsvc"
+}

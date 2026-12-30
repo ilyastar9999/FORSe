@@ -3,7 +3,7 @@ namespace forse.cli
 
 pub const FORSE_VERSION: str = "0.1.0"
 
-const USAGE: str = "usage:\n  forse new <case-dir>\n  forse add <case-dir> <path>... [--host NAME]\n  forse status <case-dir>\n  forse facts <case-dir> [--kind KIND] [--limit N]\n  forse version"
+const USAGE: str = "usage:\n  forse new <case-dir>\n  forse add <case-dir> <path>... [--host NAME]\n  forse analyze <case-dir>\n  forse status <case-dir>\n  forse facts <case-dir> [--kind KIND] [--limit N]\n  forse entities <case-dir> [--kind KIND] [--limit N]\n  forse edges <case-dir> [--limit N]\n  forse version"
 
 @derive(Copy, Eq, Show)
 pub enum CliError {
@@ -22,6 +22,9 @@ priv fn dispatch(cmd: str, argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.
         "add" => cmd_add(argv)?,
         "status" => cmd_status(argv)?,
         "facts" => cmd_facts(argv)?,
+        "analyze" => cmd_analyze(argv)?,
+        "entities" => cmd_entities(argv)?,
+        "edges" => cmd_edges(argv)?,
         "version" | "--version" => {
             say("forse ${FORSE_VERSION}")
             0u8
@@ -196,6 +199,100 @@ priv fn cmd_facts(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
             let t = if r.time_ns is .Some(v) { "${v}" } else { "-" }
             say("${r.id}  ${r.kind}  ${t}  ${r.confidence}  ${r.locator}  ${r.plugin}")
         }
+    }
+    0u8
+}
+
+@derive(sql.Row)
+priv struct EntRow {
+    id: i64
+    kind: str
+    key: str
+    label: str
+}
+
+@derive(sql.Row)
+priv struct EdgeRow {
+    id: i64
+    src_kind: str
+    src_label: str
+    relation: str
+    dst_kind: str
+    dst_label: str
+    hard: i64
+    confidence: f64
+    t_ns: Option<i64>
+}
+
+priv fn cmd_analyze(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sql.Db } fails { std.sys.IoError, std.Malformed, std.json.Bad, sql.Error, CliError } {
+    if argv.len() < 2u64 {
+        fail CliError.Usage
+    }
+    let dir = argv[1u64].clone()
+    if !(forse.core.manifest_exists(dir)?) {
+        fail CliError.NotACase
+    }
+    forse.core.init_schema()?
+    let st = forse.core.analyze_evtx()?
+    say("analyze: facts scanned ${st.facts_scanned}, new entities ${st.entities}, new edges ${st.edges}")
+    0u8
+}
+
+priv fn cmd_entities(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sql.Db } fails { std.sys.IoError, std.Malformed, std.json.Bad, sql.Error, CliError } {
+    if argv.len() < 2u64 {
+        fail CliError.Usage
+    }
+    let dir = argv[1u64].clone()
+    let kind: Option<str> = .None
+    let limit: i64 = 100i64
+    let i: u64 = 2u64
+    while i < argv.len() {
+        let a = argv[i].clone()
+        if a == "--kind" {
+            kind = .Some(argv[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--limit" {
+            limit = std.num.parse_i64(argv[i + 1u64].clone()) ?? 100i64
+            i += 2u64
+        } else {
+            fail CliError.Usage
+        }
+    }
+    if !(forse.core.manifest_exists(dir)?) {
+        fail CliError.NotACase
+    }
+    forse.core.init_schema()?
+    if kind is .Some(k) {
+        let rows = sql"SELECT id, kind, key, label FROM entities WHERE kind = ${k} ORDER BY id LIMIT ${limit}".query_as<EntRow>()?
+        for r in rows {
+            say("${r.id}  ${r.kind}  ${r.key}  ${r.label}")
+        }
+    } else {
+        let rows = sql"SELECT id, kind, key, label FROM entities ORDER BY id LIMIT ${limit}".query_as<EntRow>()?
+        for r in rows {
+            say("${r.id}  ${r.kind}  ${r.key}  ${r.label}")
+        }
+    }
+    0u8
+}
+
+priv fn cmd_edges(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sql.Db } fails { std.sys.IoError, std.Malformed, std.json.Bad, sql.Error, CliError } {
+    if argv.len() < 2u64 {
+        fail CliError.Usage
+    }
+    let dir = argv[1u64].clone()
+    let limit: i64 = 100i64
+    if argv.len() >= 4u64 && argv[2u64] == "--limit" {
+        limit = std.num.parse_i64(argv[3u64].clone()) ?? 100i64
+    }
+    if !(forse.core.manifest_exists(dir)?) {
+        fail CliError.NotACase
+    }
+    forse.core.init_schema()?
+    let rows = sql"SELECT e.id AS id, s.kind AS src_kind, s.label AS src_label, e.relation AS relation, d.kind AS dst_kind, d.label AS dst_label, e.hard AS hard, e.confidence AS confidence, e.t_ns AS t_ns FROM edges e JOIN entities s ON s.id = e.src JOIN entities d ON d.id = e.dst ORDER BY e.t_ns IS NULL, e.t_ns, e.id LIMIT ${limit}".query_as<EdgeRow>()?
+    for r in rows {
+        let h = if r.hard != 0i64 { "hard" } else { "soft" }
+        say("${r.id}  [${r.src_kind}] ${r.src_label} -${r.relation}-> [${r.dst_kind}] ${r.dst_label}  (${h} ${r.confidence})")
     }
     0u8
 }
