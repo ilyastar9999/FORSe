@@ -750,6 +750,22 @@ priv fn attr_value(x: str, key: str, from: u64, limit: u64) -> Option<str> {
     .Some(x[vstart..q].clone())
 }
 
+/// Trim whitespace and control bytes (NUL padding inside substitution strings) from both ends.
+pub fn clean_str(s: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = s.len()
+    while start < end && s.byte(start) < 0x20u8 {
+        start += 1u64
+    }
+    while end > start && s.byte(end - 1u64) < 0x20u8 {
+        end -= 1u64
+    }
+    if start >= end {
+        return "".clone()
+    }
+    s[start..end].trim().clone()
+}
+
 priv fn parse_data_entries(x: str) -> Vec<EvtxField> {
     let data: Vec<EvtxField> = Vec.new()
     let start_opt = find_opt(x, "<EventData", 0u64)
@@ -784,9 +800,9 @@ priv fn parse_data_entries(x: str) -> Vec<EvtxField> {
                             } else {
                                 let lt = lt_opt ?? 0u64
                                 let vraw = x[vstart..lt].clone()
-                                let val = vraw.trim().clone()
+                                let val = clean_str(vraw)
                                 let name_opt = attr_value(x, "Name=\"", dpos, g)
-                                let name = if name_opt is .Some(n) { n.trim().clone() } else { "".clone() }
+                                let name = if name_opt is .Some(n) { clean_str(n) } else { "".clone() }
                                 data.push(EvtxField { name, value: val })
                                 q = lt
                             }
@@ -1002,9 +1018,10 @@ pub fn ingest_evtx_bytes(d: [u8], sha: str, evidence_id: i64) -> (u64, u64) need
     if n < 4096u64 {
         return (0u64, 0u64)
     }
-    let nchunks = rd16(d, 42u64)
+    // Header "number of chunks" (u16 @42) can be stale after the log grows/wraps; the real
+    // extent is the file size. Chunks without the ElfChnk magic are skipped by the scanner.
     let maxchunks = (n - 4096u64) / 65536u64
-    let ccount = if nchunks < maxchunks { nchunks } else { maxchunks }
+    let ccount = maxchunks
     let records: u64 = 0
     let inserted: u64 = 0
     let ci: u64 = 0

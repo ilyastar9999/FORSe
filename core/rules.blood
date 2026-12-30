@@ -195,7 +195,9 @@ priv fn rule_service_user_path() -> u64 needs { sql.Db } fails { sql.Error } {
         let ipath = pv(pairs.clone(), "ImagePath".clone()) ?? "".clone()
         let low = std.text.ascii_lower_str(ipath.clone())
         let bad = low.contains("\\users\\") || low.contains("\\programdata\\") || low.contains("\\appdata\\") || low.contains("\\temp\\") || low.contains("\\public\\") || low.contains("\\perflogs\\")
-        if bad {
+        // known-good locations: Defender platform/definitions, and WinPmem's temp driver (pmeXXXX.tmp)
+        let known = low.contains("windows defender") || low.contains("\\temp\\pme") || low.contains("microsoft\\windows\\windows defender")
+        if bad && !known {
             let title = "Service from user-writable path: ${svc} (${ipath})"
             let fj = "[${f.id}]"
             if finding_add("high".clone(), title, "[\"T1543.003\"]".clone(), "corr.service_user_path".clone(), fj, f.time_ns)? {
@@ -253,6 +255,47 @@ priv fn rule_explicit_creds() -> u64 needs { sql.Db } fails { sql.Error } {
     n
 }
 
+/// Rule: member added to a local privileged group (4732) — match by well-known SID, not by localized name.
+priv fn rule_local_admin_add() -> u64 needs { sql.Db } fails { sql.Error } {
+    let n: u64 = 0u64
+    for f in facts_of_kind("win.evtx.4732".clone())? {
+        let pairs = pairs_of(f.attrs.clone())
+        let tsid = pv(pairs.clone(), "TargetSid".clone()) ?? "".clone()
+        let grp = pv(pairs.clone(), "TargetUserName".clone()) ?? "?".clone()
+        if tsid == "S-1-5-32-544" || tsid == "S-1-5-32-548" || tsid == "S-1-5-32-551" || tsid == "S-1-5-32-549" {
+            let msid = pv(pairs.clone(), "MemberSid".clone()) ?? "?".clone()
+            let title = "Local privileged group add: member ${msid} -> ${grp} (${tsid})"
+            let fj = "[${f.id}]"
+            if finding_add("high".clone(), title, "[\"T1098\"]".clone(), "corr.local_admin_add".clone(), fj, f.time_ns)? {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
+/// Rule: scheduled task registered (TaskScheduler 106) outside the usual Microsoft/Google updater set.
+priv fn rule_task_created() -> u64 needs { sql.Db } fails { sql.Error } {
+    let n: u64 = 0u64
+    for f in facts_of_kind("win.evtx.106".clone())? {
+        let pairs = pairs_of(f.attrs.clone())
+        let name = pv(pairs.clone(), "TaskName".clone()) ?? "".clone()
+        if name.is_empty() {
+            continue
+        }
+        let low = std.text.ascii_lower_str(name.clone())
+        let benign = low.contains("updateorchestrator") || low.contains("googleupdater") || low.contains("windowsupdate") || low.contains("googleupdate") || low.contains("plugscheduler")
+        if !benign {
+            let title = "Scheduled task registered: ${name}"
+            let fj = "[${f.id}]"
+            if finding_add("medium".clone(), title, "[\"T1053.005\"]".clone(), "corr.task_created".clone(), fj, f.time_ns)? {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
 /// Run every correlation rule. Idempotent: existing (rule, title) pairs are skipped.
 pub fn run_rules() -> RuleStats needs { sql.Db } fails { sql.Error } {
     let n: u64 = 0u64
@@ -263,7 +306,9 @@ pub fn run_rules() -> RuleStats needs { sql.Db } fails { sql.Error } {
     n += rule_service_user_path()?
     n += rule_external_logon()?
     n += rule_explicit_creds()?
-    RuleStats { findings: n, rules: 7u64 }
+    n += rule_local_admin_add()?
+    n += rule_task_created()?
+    RuleStats { findings: n, rules: 9u64 }
 }
 
 test "private ip classifier" {

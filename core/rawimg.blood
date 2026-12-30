@@ -1,0 +1,32 @@
+/// Raw disk image (dd-style file) exposed through the same chunk interface as EwfImage,
+/// so the NTFS/image pipeline works on plain raw images too.
+namespace forse.core
+
+pub fn ewf_open_raw(path: str) -> EwfImage needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.stat(path)?.len
+    let chunk: u64 = 32768u64
+    let n = (size + chunk - 1u64) / chunk
+    let chunks: Vec<EwfChunkRef> = Vec.new()
+    let i: u64 = 0u64
+    while i < n {
+        chunks.push(EwfChunkRef { seg: 0u64, off: i * chunk, compressed: false })
+        i += 1u64
+    }
+    let segs: Vec<str> = Vec.new()
+    segs.push(path.clone())
+    EwfImage { seg_paths: segs, chunk_size: chunk, chunk_count: n, media_size: size, chunks }
+}
+
+test "raw image read at boot offset" {
+    provide { std.sys.Host } {
+        let corpus = std.sys.Env.var("FORSE_CORPUS") ?? "/srv/forse-corpus"
+        let p = "${corpus}/data/dc/ubnist1.gen3.raw"
+        if std.sys.Fs.exists(p) ?? false {
+            let img = ewf_open_raw(p)?
+            let st = std.sys.Fs.stat(p)?
+            assert img.media_size == st.len
+            let b = ewf_read(img, 0u64, 512u64)?
+            assert b.len() == 512u64
+        }
+    }
+}

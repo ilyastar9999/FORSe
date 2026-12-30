@@ -19,6 +19,7 @@ pub enum Format {
     Hiberfil,
     Mft,
     Prefetch,
+    RawDisk,
     Json,
     Text,
     Unknown,
@@ -42,6 +43,7 @@ pub fn Format.as_str(f: Format) -> str {
         .Hiberfil => "hiberfil",
         .Mft => "mft",
         .Prefetch => "prefetch",
+        .RawDisk => "raw_disk",
         .Json => "json",
         .Text => "text",
         .Unknown => "unknown",
@@ -166,10 +168,35 @@ priv fn read_head(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoE
     std.sys.Fs.read_exact_at(fd, 0u64, want)?
 }
 
+/// Boot sector of an MBR disk: 0x55AA signature plus at least one plausible partition entry.
+pub fn looks_like_disk(head: [u8]) -> bool {
+    if head.len() < 512u64 {
+        return false
+    }
+    if head[510u64] != 0x55u8 || head[511u64] != 0xaau8 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let e = 446u64 + i * 16u64
+        let ptype = head[e + 4u64]
+        let lba = head[e + 8u64].to_u64() | (head[e + 9u64].to_u64() << 8u64) | (head[e + 10u64].to_u64() << 16u64) | (head[e + 11u64].to_u64() << 24u64)
+        let nsec = head[e + 12u64].to_u64() | (head[e + 13u64].to_u64() << 8u64) | (head[e + 14u64].to_u64() << 16u64) | (head[e + 15u64].to_u64() << 24u64)
+        if ptype != 0u8 && lba > 0u64 && nsec > 0u64 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 pub fn detect_path(path: str) -> Detected needs { std.sys.Fs } fails { std.sys.IoError } {
     let head = read_head(path)?
     if detect_bytes(head.view_of()) is .Some(f) {
         return Detected { format: f, how: "signature" }
+    }
+    if looks_like_disk(head.view_of()) {
+        return Detected { format: Format.RawDisk, how: "mbr" }
     }
     if extension_of(path) is .Some(ext) {
         if ext_format(ext) is .Some(f2) {

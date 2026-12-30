@@ -110,9 +110,13 @@ priv fn cmd_add(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
                     "ok",
                     "records=${recs} facts=${nf}",
                 )?
-            } else if det.format is forse.core.Format.Ewf {
+            } else if det.format is forse.core.Format.Ewf || det.format is forse.core.Format.RawDisk {
                 let r: (u64, u64, u64) = try {
-                    forse.core.ingest_ewf_image(f, sha, host, eid)?
+                    if det.format is forse.core.Format.Ewf {
+                        forse.core.ingest_ewf_image(f, sha, host, eid)?
+                    } else {
+                        forse.core.ingest_raw_image(f, sha, host, eid)?
+                    }
                 } catch {
                     _ => (0u64, 0u64, 0u64),
                 }

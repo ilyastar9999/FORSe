@@ -59,8 +59,7 @@ pub fn image_partitions(img: EwfImage) -> Vec<Partition> needs { std.sys.Fs } fa
     mbr_partitions(boot.view_of())
 }
 
-/// Extract every `.evtx` file of a Windows disk image (E01) and parse it into facts.
-/// Returns (ntfs_volumes, evtx_files, evtx_facts).
+/// Extract every `.evtx` file of an E01 disk image and parse it into facts.
 pub fn ingest_ewf_image(
     first_segment: str,
     image_sha: str,
@@ -68,6 +67,28 @@ pub fn ingest_ewf_image(
     image_evidence_id: i64,
 ) -> (u64, u64, u64) needs { std.sys.Fs, sql.Db } fails { std.sys.IoError, sql.Error, EwfError } {
     let img = ewf_open(first_segment)?
+    ingest_image(img, image_sha, host_hint, image_evidence_id)?
+}
+
+/// Extract every `.evtx` file of a raw (dd) disk image and parse it into facts.
+pub fn ingest_raw_image(
+    path: str,
+    image_sha: str,
+    host_hint: Option<str>,
+    image_evidence_id: i64,
+) -> (u64, u64, u64) needs { std.sys.Fs, sql.Db } fails { std.sys.IoError, sql.Error } {
+    let img = ewf_open_raw(path)?
+    ingest_image(img, image_sha, host_hint, image_evidence_id)?
+}
+
+/// Extract every `.evtx` file of a disk image (E01 or raw) and parse it into facts.
+/// Returns (ntfs_volumes, evtx_files, evtx_facts).
+pub fn ingest_image(
+    img: EwfImage,
+    image_sha: str,
+    host_hint: Option<str>,
+    image_evidence_id: i64,
+) -> (u64, u64, u64) needs { std.sys.Fs, sql.Db } fails { std.sys.IoError, sql.Error } {
     let parts = image_partitions(img)?
     let short = image_sha[0u64..12u64].clone()
     let vols: u64 = 0u64
