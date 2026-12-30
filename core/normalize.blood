@@ -422,6 +422,20 @@ pub fn analyze_evtx() -> NormStats needs { sql.Db } fails { sql.Error } {
                 if tnew { n_ent += 1u64 }
                 if edge_insert(task_id, host_id, "installed_on", fid, "norm.evtx.4698", 1.0f64, true, tns)? { n_edge += 1u64 }
             }
+        } else if event_id == 4720i64 {
+            // local account created: actor -> new user ("created_on" the host)
+            let (uid, uopt, unew) = user_entity(computer.clone(), host_id, pairs.clone(), "TargetSid".clone(), "TargetUserName".clone(), "TargetDomainName".clone())?
+            if unew { n_ent += 1u64 }
+            if uopt is .Some(uc) {
+                if edge_insert(host_id, uc, "created_account", fid, "norm.evtx.4720", 1.0f64, true, tns)? { n_edge += 1u64 }
+            }
+        } else if event_id == 1102i64 || (event_id == 104i64 && (attr_field(attrs.clone(), "channel") ?? "").contains("System")) {
+            // event log cleared: host -> Log entity
+            let lname = if event_id == 1102i64 { "security" } else { "system" }
+            let lkey = "log:${std.text.ascii_lower_str(computer.clone())}:${lname}"
+            let (lid, lnew) = entity_upsert("Log", lkey, .Some(host_id), "Windows ${lname} event log")?
+            if lnew { n_ent += 1u64 }
+            if edge_insert(host_id, lid, "cleared_log", fid, "norm.evtx.1102", 1.0f64, true, tns)? { n_edge += 1u64 }
         } else if event_id == 5140i64 || event_id == 5145i64 {
             // network share access
             if pv(pairs.clone(), "ShareName".clone()) is .Some(share) {

@@ -1,0 +1,949 @@
+/// FORSe Studio: native desktop UI (pkg/ui) — case overview + interactive timeline map.
+namespace forse.ui
+
+pub const W: f32 = 1240.0
+pub const H: f32 = 760.0
+pub const TOP_H: f32 = 44.0
+pub const LEFT_W: f32 = 268.0
+pub const RIGHT_W: f32 = 320.0
+pub const MAP_W: f32 = W - LEFT_W - RIGHT_W
+pub const MAP_H: f32 = H - TOP_H
+pub const TILES: u64 = 4u64
+pub const HEAD_H: f32 = 18.0
+pub const TILE_H: f32 = (MAP_H - HEAD_H) / 4.0
+pub const LANE_H: f32 = 22.0
+pub const MAX_NODES: u64 = 150u64
+pub const MAX_EDGES: u64 = 160u64
+pub const MAX_EXPAND: u64 = 20u64
+pub const HOP_MAX: u64 = 6u64
+
+@derive(Copy, Eq)
+pub enum Msg {
+    /// kind: 0 down, 1 move, 2 up, 3 wheel; coords are quarter-pixels of the map area.
+    Ptr { k: u8, x: i32, y: i32, dx: i32, dy: i32 },
+    Focus { i: i32 },
+    Fit,
+    Expand,
+    Clear,
+}
+
+pub struct GNode {
+    pub id: i64,
+    pub kind: str,
+    pub label: str,
+    pub key: str,
+    pub t: i64,
+    pub lane: u32,
+    pub find: i32,
+}
+
+pub struct GEdge {
+    pub s: u32,
+    pub d: u32,
+    pub rel: str,
+    pub hard: bool,
+    pub t: i64,
+    pub fact: i64,
+}
+
+pub struct GFinding {
+    pub sev: str,
+    pub title: str,
+    pub rule: str,
+    pub attack: str,
+    pub t: i64,
+    pub nodes: Vec<u32>,
+}
+
+pub struct Graph {
+    pub nodes: Vec<GNode>,
+    pub edges: Vec<GEdge>,
+    pub findings: Vec<GFinding>,
+    pub lanes: Vec<str>,
+    pub fact_kind: Vec<str>,
+    pub fact_loc: Vec<str>,
+    pub fact_path: Vec<str>,
+    pub case_name: str,
+    pub n_facts: i64,
+}
+
+pub struct State {
+    pub g: Graph,
+    pub t0: i64,
+    pub tspan: i64,
+    pub row_top: f32,
+    pub sel: i32,
+    pub focus: i32,
+    pub expanded: Vec<u32>,
+    pub vis: Vec<u32>,
+    pub vis_e: Vec<u32>,
+    pub row_of: Vec<i32>,
+    pub lane_h: f32,
+    pub dragging: bool,
+    pub drag_x: f32,
+    pub drag_y: f32,
+    pub hover: i32,
+    pub px: i32,
+    pub py: i32,
+}
+
+@derive(sql.Row)
+priv struct QEnt {
+    id: i64,
+    kind: str,
+    key: str,
+    label: str,
+}
+
+@derive(sql.Row)
+priv struct QEdge {
+    src: i64,
+    dst: i64,
+    relation: str,
+    hard: i64,
+    support: str,
+    t_ns: Option<i64>,
+}
+
+@derive(sql.Row)
+priv struct QFind {
+    severity: str,
+    title: str,
+    attack: str,
+    rule: str,
+    facts: str,
+    t_ns: Option<i64>,
+}
+
+@derive(sql.Row)
+priv struct QFact {
+    id: i64,
+    kind: str,
+    locator: str,
+    path: str,
+}
+
+@derive(sql.Row)
+priv struct QVec {
+    vector_id: i64,
+    entity_id: i64,
+}
+
+@derive(sql.Row)
+priv struct QVecRow {
+    id: i64,
+    label: str,
+}
+
+/// First integer inside a JSON array like `[123]` (0 when none).
+priv fn first_int(s: str) -> i64 {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let stop = false
+    while i < s.len() && !stop {
+        let ch = s.byte(i)
+        if ch >= '0' && ch <= '9' {
+            b.push_byte(ch)
+        } else if b.len() > 0u64 {
+            stop = true
+        }
+        i += 1u64
+    }
+    if b.len() == 0u64 {
+        return 0i64
+    }
+    std.num.parse_i64(b.to_str() ?? "0") ?? 0i64
+}
+
+/// All integers inside a JSON array.
+priv fn int_list(s: str) -> Vec<i64> {
+    let out: Vec<i64> = Vec.new()
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch >= '0' && ch <= '9' {
+            b.push_byte(ch)
+        } else if b.len() > 0u64 {
+            out.push(std.num.parse_i64(b.to_str() ?? "0") ?? 0i64)
+            b.clear()
+        }
+        i += 1u64
+    }
+    if b.len() > 0u64 {
+        out.push(std.num.parse_i64(b.to_str() ?? "0") ?? 0i64)
+    }
+    out
+}
+
+priv fn load_graph(dir: str) -> Graph needs { sql.Db } fails { sql.Error } {
+    let case_name = base_name(dir.clone())
+    // lanes: index 0 is the shared "other" lane, then one lane per vector
+    let lanes: Vec<str> = Vec.new()
+    lanes.push("vector".clone())
+    let vrows = sql"SELECT id, label FROM vectors ORDER BY id".query_as<QVecRow>()?
+    for v in vrows {
+        while lanes.len().to_i64() <= v.id {
+            lanes.push("vector".clone())
+        }
+        lanes[v.id.to_u64()] = v.label.clone()
+    }
+    // extra lanes for entities that no logon session owns: grouped by kind family
+    let kind_base = lanes.len().to_u32()
+    lanes.push("network · endpoints / flows / domains".clone())
+    lanes.push("files".clone())
+    lanes.push("services · tasks".clone())
+    lanes.push("registry".clone())
+    lanes.push("processes".clone())
+    lanes.push("identities · users / hosts".clone())
+    lanes.push("other".clone())
+    let ent_lane = std.Map.new<i64, u32>()
+    let ves = sql"SELECT vector_id, entity_id FROM vector_entities".query_as<QVec>()?
+    for ve in ves {
+        if !ent_lane.contains(ve.entity_id) {
+            ent_lane.insert(ve.entity_id, ve.vector_id.to_u32())
+        }
+    }
+    // entities -> nodes
+    let nodes: Vec<GNode> = Vec.new()
+    let node_of = std.Map.new<i64, u32>()
+    let ents = sql"SELECT id, kind, key, label FROM entities ORDER BY id".query_as<QEnt>()?
+    for e in ents {
+        let idx = nodes.len().to_u32()
+        node_of.insert(e.id, idx)
+        let lane: u32 = match ent_lane.get_cloned(e.id) {
+            .Some(l) => l,
+            .None => kind_base + kind_lane(e.kind.clone()),
+        }
+        let lbl: str = if e.label.is_empty() { e.key.clone() } else { e.label.clone() }
+        nodes.push(GNode { id: e.id, kind: e.kind.clone(), label: lbl, key: e.key.clone(), t: 0i64, lane, find: -1i32 })
+    }
+    // facts (for the inspector)
+    let fkind: Vec<str> = Vec.new()
+    let floc: Vec<str> = Vec.new()
+    let fpath: Vec<str> = Vec.new()
+    let frows = sql"SELECT f.id AS id, f.kind AS kind, f.locator AS locator, e.path AS path FROM facts f JOIN evidence e ON e.id = f.evidence_id".query_as<QFact>()?
+    let maxf: i64 = 0i64
+    for f in frows {
+        if f.id > maxf {
+            maxf = f.id
+        }
+    }
+    let i0: i64 = 0i64
+    while i0 <= maxf {
+        fkind.push("".clone())
+        floc.push("".clone())
+        fpath.push("".clone())
+        i0 += 1i64
+    }
+    let frows2 = sql"SELECT f.id AS id, f.kind AS kind, f.locator AS locator, e.path AS path FROM facts f JOIN evidence e ON e.id = f.evidence_id".query_as<QFact>()?
+    for f in frows2 {
+        let fi = f.id.to_u64()
+        if fi < fkind.len() {
+            fkind[fi] = f.kind.clone()
+            floc[fi] = f.locator.clone()
+            fpath[fi] = f.path.clone()
+        }
+    }
+    // edges
+    let edges: Vec<GEdge> = Vec.new()
+    let fact_edge = std.Map.new<i64, u32>()
+    let erows = sql"SELECT src, dst, relation, hard, support, t_ns FROM edges ORDER BY id".query_as<QEdge>()?
+    for e in erows {
+        let si = node_of.get_cloned(e.src)
+        let di = node_of.get_cloned(e.dst)
+        if si is .Some(sv) && di is .Some(dv) {
+            let fid = first_int(e.support.clone())
+            let t: i64 = match e.t_ns {
+                .Some(x) => x,
+                .None => 0i64,
+            }
+            let eidx = edges.len().to_u32()
+            edges.push(GEdge { s: sv, d: dv, rel: e.relation.clone(), hard: e.hard != 0i64, t, fact: fid })
+            if fid > 0i64 && !fact_edge.contains(fid) {
+                fact_edge.insert(fid, eidx)
+            }
+            if t > 0i64 {
+                let su = sv.to_u64()
+                let du = dv.to_u64()
+                if nodes[su].t == 0i64 || t < nodes[su].t {
+                    nodes[su].t = t
+                }
+                if nodes[du].t == 0i64 || t < nodes[du].t {
+                    nodes[du].t = t
+                }
+            }
+        }
+    }
+    // findings
+    let findings: Vec<GFinding> = Vec.new()
+    let fnd = sql"SELECT severity, title, attack, rule, facts, t_ns FROM findings ORDER BY id".query_as<QFind>()?
+    for f in fnd {
+        let ns: Vec<u32> = Vec.new()
+        let ids = int_list(f.facts.clone())
+        let k: u64 = 0u64
+        while k < ids.len() {
+            match fact_edge.get_cloned(ids[k]) {
+                .Some(ei) => {
+                    let e = edges[ei.to_u64()]
+                    add_unique(mut ns, e.s)
+                    add_unique(mut ns, e.d)
+                },
+                .None => {},
+            }
+            k += 1u64
+        }
+        let findex = findings.len().to_i32()
+        let tn: i64 = match f.t_ns {
+            .Some(x) => x,
+            .None => 0i64,
+        }
+        let kk: u64 = 0u64
+        while kk < ns.len() {
+            let ni = ns[kk].to_u64()
+            if nodes[ni].find < 0i32 {
+                nodes[ni].find = findex
+            }
+            if nodes[ni].t == 0i64 && tn > 0i64 {
+                nodes[ni].t = tn
+            }
+            kk += 1u64
+        }
+        findings.push(GFinding {
+            sev: f.severity.clone(),
+            title: f.title.clone(),
+            rule: f.rule.clone(),
+            attack: f.attack.clone(),
+            t: tn,
+            nodes: ns.clone(),
+        })
+    }
+    let nfacts: i64 = sql"SELECT count(*) FROM facts".scalar_opt<i64>()? ?? 0i64
+    Graph {
+        nodes,
+        edges,
+        findings,
+        lanes,
+        fact_kind: fkind,
+        fact_loc: floc,
+        fact_path: fpath,
+        case_name,
+        n_facts: nfacts,
+    }
+}
+
+priv fn base_name(p: str) -> str {
+    let q = p.clone()
+    let n = q.len()
+    let t = q.trim().clone()
+    if t.len() == 0u64 {
+        return "case".clone()
+    }
+    let i = t.len()
+    let cut: u64 = 0u64
+    let found = false
+    let k = t.len()
+    while k > 0u64 && !found {
+        k -= 1u64
+        if t.byte(k) == '/' {
+            cut = k + 1u64
+            found = true
+        }
+    }
+    let _ = n
+    t[cut..t.len()].clone()
+}
+
+priv fn add_unique(mut xs: Vec<u32>, v: u32) {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == v {
+            return
+        }
+        i += 1u64
+    }
+    xs.push(v)
+}
+
+priv fn kind_lane(k: str) -> u32 {
+    if k == "Endpoint" || k == "Flow" || k == "Domain" { return 0u32 }
+    if k == "File" { return 1u32 }
+    if k == "Service" || k == "Task" { return 2u32 }
+    if k == "RegistryKey" { return 3u32 }
+    if k == "Process" { return 4u32 }
+    if k == "User" || k == "Host" { return 5u32 }
+    6u32
+}
+
+priv fn kind_color(k: str) -> ui.Color {
+    if k == "Process" { return ui.Color.srgb(255u8, 159u8, 67u8, 1.0) }
+    if k == "Service" { return ui.Color.srgb(255u8, 107u8, 107u8, 1.0) }
+    if k == "File" { return ui.Color.srgb(78u8, 205u8, 196u8, 1.0) }
+    if k == "User" { return ui.Color.srgb(255u8, 230u8, 109u8, 1.0) }
+    if k == "LogonSession" { return ui.Color.srgb(162u8, 155u8, 254u8, 1.0) }
+    if k == "Endpoint" { return ui.Color.srgb(116u8, 185u8, 255u8, 1.0) }
+    if k == "Flow" { return ui.Color.srgb(85u8, 239u8, 196u8, 1.0) }
+    if k == "Domain" { return ui.Color.srgb(253u8, 121u8, 168u8, 1.0) }
+    if k == "RegistryKey" { return ui.Color.srgb(253u8, 203u8, 110u8, 1.0) }
+    if k == "Host" { return ui.Color.srgb(240u8, 240u8, 240u8, 1.0) }
+    if k == "Task" { return ui.Color.srgb(225u8, 112u8, 85u8, 1.0) }
+    ui.Color.srgb(149u8, 165u8, 166u8, 1.0)
+}
+
+/// Screen x of a timestamp in the current time window.
+priv fn sx(s: State, t: i64) -> f32 {
+    let xx = (t - s.t0).to_f32() * (MAP_W / s.tspan.to_f32())
+    // nodes outside the time window stick to the map edge instead of vanishing
+    if xx < -8.0 {
+        -8.0
+    } else if xx > MAP_W + 8.0 {
+        MAP_W + 8.0
+    } else {
+        xx
+    }
+}
+
+/// Screen y of a lane (map coordinates, before tile offset), jittered per node so that
+/// nodes sharing a lane do not sit on one pixel line.
+priv fn sy(s: State, lane: u32, ni: u64) -> f32 {
+    if lane.to_u64() >= s.row_of.len() {
+        return -1000.0
+    }
+    let r = s.row_of[lane.to_u64()]
+    if r < 0i32 {
+        return -1000.0
+    }
+    let j = ((ni * 2654435761u64) >> 13u64) % 9u64
+    r.to_f32() * s.lane_h - s.row_top + 8.0 + j.to_f32() * 1.4
+}
+
+/// Recompute the visible node/edge sets and lane rows from focus + expansion.
+priv fn recompute(mut s: State) {
+    let n = s.g.nodes.len()
+    let mark = Vec.new()
+    let i: u64 = 0u64
+    while i < n {
+        mark.push(0u8)
+        i += 1u64
+    }
+    if s.focus < 0 {
+        let fi: u64 = 0u64
+        while fi < s.g.findings.len() {
+            let ns = s.g.findings[fi].nodes.clone()
+            let k: u64 = 0u64
+            while k < ns.len() {
+                mark[ns[k].to_u64()] = 1u8
+                k += 1u64
+            }
+            fi += 1u64
+        }
+    } else {
+        let fi = s.focus.to_u64()
+        if fi < s.g.findings.len() {
+            let ns = s.g.findings[fi].nodes.clone()
+            let k: u64 = 0u64
+            while k < ns.len() {
+                mark[ns[k].to_u64()] = 1u8
+                k += 1u64
+            }
+        }
+    }
+    // one hop of context around every finding node (hard edges first), then user expansions
+    let seeds: Vec<u32> = Vec.new()
+    let si: u64 = 0u64
+    while si < n {
+        if mark[si] != 0u8 {
+            seeds.push(si.to_u32())
+        }
+        si += 1u64
+    }
+    let sd: u64 = 0u64
+    while sd < seeds.len() {
+        let target = seeds[sd]
+        let added: u64 = 0u64
+        let ei: u64 = 0u64
+        while ei < s.g.edges.len() && added < HOP_MAX {
+            let e = s.g.edges[ei]
+            let other: i64 = if e.s == target {
+                e.d.to_i64()
+            } else if e.d == target {
+                e.s.to_i64()
+            } else {
+                -1i64
+            }
+            if other >= 0i64 {
+                let oi = other.to_u64()
+                if oi < n && mark[oi] == 0u8 {
+                    mark[oi] = 1u8
+                    added += 1u64
+                }
+            }
+            ei += 1u64
+        }
+        sd += 1u64
+    }
+    // expand: neighbours of expanded nodes
+    let ex: u64 = 0u64
+    while ex < s.expanded.len() {
+        let target = s.expanded[ex]
+        let added: u64 = 0u64
+        let ei: u64 = 0u64
+        while ei < s.g.edges.len() && added < MAX_EXPAND {
+            let e = s.g.edges[ei]
+            let other: i64 = if e.s == target {
+                e.d.to_i64()
+            } else if e.d == target {
+                e.s.to_i64()
+            } else {
+                -1i64
+            }
+            if other >= 0i64 {
+                let oi = other.to_u64()
+                if oi < n && mark[oi] == 0u8 {
+                    mark[oi] = 1u8
+                    added += 1u64
+                }
+            }
+            ei += 1u64
+        }
+        ex += 1u64
+    }
+    // collect visible nodes (cap)
+    let vis: Vec<u32> = Vec.new()
+    let i2: u64 = 0u64
+    while i2 < n && vis.len() < MAX_NODES {
+        if mark[i2] != 0u8 {
+            vis.push(i2.to_u32())
+        }
+        i2 += 1u64
+    }
+    // lane rows: distinct lanes sorted, then assigned rows
+    let lanes_seen: Vec<u32> = Vec.new()
+    let k2: u64 = 0u64
+    while k2 < vis.len() {
+        add_unique(mut lanes_seen, s.g.nodes[vis[k2].to_u64()].lane)
+        k2 += 1u64
+    }
+    sort_u32(mut lanes_seen)
+    let row_of = Vec.new()
+    let li: u64 = 0u64
+    while li < s.g.lanes.len() {
+        row_of.push(-1i32)
+        li += 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < lanes_seen.len() {
+        let ln = lanes_seen[ri].to_u64()
+        if ln < row_of.len() {
+            row_of[ln] = ri.to_i32()
+        }
+        ri += 1u64
+    }
+    // visible edges: both ends visible
+    let vis_e: Vec<u32> = Vec.new()
+    let ei2: u64 = 0u64
+    while ei2 < s.g.edges.len() && vis_e.len() < MAX_EDGES {
+        let e = s.g.edges[ei2]
+        if mark[e.s.to_u64()] != 0u8 && mark[e.d.to_u64()] != 0u8 {
+            vis_e.push(ei2.to_u32())
+        }
+        ei2 += 1u64
+    }
+    s.vis = vis
+    s.vis_e = vis_e
+    s.row_of = row_of
+    let rows = lanes_seen.len().to_f32()
+    let lh = if rows < 1.0 { 24.0 } else { (MAP_H - 28.0) / rows }
+    s.lane_h = if lh > 96.0 { 96.0 } else if lh < 18.0 { 18.0 } else { lh }
+}
+
+priv fn sort_u32(mut xs: Vec<u32>) {
+    let i: u64 = 1u64
+    while i < xs.len() {
+        let v = xs[i]
+        let j = i
+        let going = true
+        while j > 0u64 && going {
+            if xs[j - 1u64] > v {
+                xs[j] = xs[j - 1u64]
+                j = j - 1u64
+            } else {
+                going = false
+            }
+        }
+        xs[j] = v
+        i += 1u64
+    }
+}
+
+/// Fit the time window and vertical scroll to the visible nodes.
+priv fn fit(mut s: State) {
+    let tmin: i64 = 0i64
+    let tmax: i64 = 0i64
+    if s.focus < 0 {
+        let fi: u64 = 0u64
+        while fi < s.g.findings.len() {
+            let t = s.g.findings[fi].t
+            if t > 0i64 {
+                if tmin == 0i64 || t < tmin { tmin = t }
+                if t > tmax { tmax = t }
+            }
+            fi += 1u64
+        }
+    } else {
+        let fi = s.focus.to_u64()
+        if fi < s.g.findings.len() {
+            let t = s.g.findings[fi].t
+            if t > 0i64 {
+                tmin = t - 300000000000i64
+                tmax = t + 300000000000i64
+            }
+        }
+    }
+    if tmin == 0i64 {
+    let i: u64 = 0u64
+    while i < s.vis.len() {
+        let t = s.g.nodes[s.vis[i].to_u64()].t
+        if t > 0i64 {
+            if tmin == 0i64 || t < tmin {
+                tmin = t
+            }
+            if t > tmax {
+                tmax = t
+            }
+        }
+        i += 1u64
+    }
+    }
+    if tmin == 0i64 {
+        s.t0 = 0i64
+        s.tspan = 86400000000000i64
+    } else {
+        let span = tmax - tmin
+        let pad: i64 = if span < 1000000000i64 { 1000000000i64 } else { span / 12i64 }
+        s.t0 = tmin - pad
+        s.tspan = span + 2i64 * pad
+        if s.tspan < 1000000i64 {
+            s.tspan = 1000000i64
+        }
+    }
+    s.row_top = 0.0
+}
+
+priv fn pick(s: State, x: f32, y: f32) -> i32 {
+    let best: i32 = -1i32
+    let bestd: f32 = 16.0
+    let i: u64 = 0u64
+    while i < s.vis.len() {
+        let ni = s.vis[i].to_u64()
+        let nd = s.g.nodes[ni]
+        let nx = sx(s, nd.t)
+        let ny = sy(s, nd.lane, ni)
+        let dx = nx - x
+        let dy = ny - y
+        let d = std.f32.sqrt(dx * dx + dy * dy)
+        if d < bestd {
+            bestd = d
+            best = ni.to_i32()
+        }
+        i += 1u64
+    }
+    best
+}
+
+priv fn lane_label(s: State, lane: u32) -> str {
+    if lane.to_u64() < s.g.lanes.len() {
+        s.g.lanes[lane.to_u64()].clone()
+    } else {
+        "?".clone()
+    }
+}
+
+priv fn paint_tile(mut c: ui.canvas.Ctx, s: State, tile_y: f32) {
+    c.set_clip(ui.Rect.new(0.0, 0.0, MAP_W, TILE_H))
+    // edges
+    let i: u64 = 0u64
+    while i < s.vis_e.len() {
+        let e = s.g.edges[s.vis_e[i].to_u64()]
+        let a = s.g.nodes[e.s.to_u64()]
+        let b = s.g.nodes[e.d.to_u64()]
+        let ax = sx(s, a.t)
+        let ay = sy(s, a.lane, e.s.to_u64()) - tile_y
+        let bx = sx(s, b.t)
+        let by = sy(s, b.lane, e.d.to_u64()) - tile_y
+        let ink = if e.hard {
+            ui.Color.srgb(130u8, 148u8, 178u8, 0.55)
+        } else {
+            ui.Color.srgb(110u8, 120u8, 140u8, 0.28)
+        }
+        let st = ui.canvas.StrokeStyle {
+            width: if e.hard { 1.4 } else { 1.0 },
+            ink,
+            dash_period: if e.hard { 0.0 } else { 7.0 },
+            dash_duty: if e.hard { 1.0 } else { 0.55 },
+            caps: if e.hard { 0u32 } else { ui.CAP_DASH },
+            ..ui.canvas.StrokeStyle.plain(ink)
+        }
+        c.line(ui.canvas.Pt.new(ax, ay), ui.canvas.Pt.new(bx, by), st)
+        i += 1u64
+    }
+    // nodes whose y falls in this tile band
+    let k: u64 = 0u64
+    while k < s.vis.len() {
+        let ni = s.vis[k].to_u64()
+        let nd = s.g.nodes[ni]
+        let ny = sy(s, nd.lane, ni)
+        if ny >= tile_y - 8.0 && ny <= tile_y + TILE_H + 8.0 {
+            let nx = sx(s, nd.t)
+            let ly = ny - tile_y
+            let ink = kind_color(nd.kind.clone())
+            let is_sel = s.sel == ni.to_i32()
+            let is_find = nd.find >= 0i32
+            let r: f32 = if is_sel {
+                9.0
+            } else if is_find {
+                7.0
+            } else {
+                5.0
+            }
+            if is_sel {
+                let halo = ui.canvas.StrokeStyle {
+                    width: r + 8.0,
+                    ink: ui.Color.srgb(255u8, 255u8, 255u8, 0.35),
+                    caps: ui.CAP_ROUND,
+                    ..ui.canvas.StrokeStyle.plain(ink)
+                }
+                c.line(ui.canvas.Pt.new(nx, ly), ui.canvas.Pt.new(nx + 0.2, ly), halo)
+            } else if is_find {
+                let halo = ui.canvas.StrokeStyle {
+                    width: r + 5.0,
+                    ink: ui.Color.srgb(255u8, 90u8, 90u8, 0.30),
+                    caps: ui.CAP_ROUND,
+                    ..ui.canvas.StrokeStyle.plain(ink)
+                }
+                c.line(ui.canvas.Pt.new(nx, ly), ui.canvas.Pt.new(nx + 0.2, ly), halo)
+            }
+            let dot = ui.canvas.StrokeStyle {
+                width: r,
+                ink,
+                caps: ui.CAP_ROUND,
+                ..ui.canvas.StrokeStyle.plain(ink)
+            }
+            c.line(ui.canvas.Pt.new(nx, ly), ui.canvas.Pt.new(nx + 0.2, ly), dot)
+        }
+        k += 1u64
+    }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let th = ui.Theme.dark()
+    let root_st = v.style(ui.Style { bg: .Some(th.bg) })
+    let bar_st = v.style(ui.Style { bg: .Some(th.surface), pad: ui.Insets.all(10.0) })
+    let panel_st = v.style(ui.Style { bg: .Some(th.surface), pad: ui.Insets.all(8.0) })
+    let head_st = v.style(ui.Style { color: .Some(th.muted) })
+    let dim_st = v.style(ui.Style { color: .Some(th.muted) })
+    let map_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(12u8, 14u8, 20u8, 1.0)) })
+    v.col("root", ui.Box { h: .Fill, style: root_st }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(TOP_H), gap: 12.0, align: .Center, style: bar_st }) { mut v =>
+            v.text("title", "FORSe Studio  ·  ${s.g.case_name}", ui.StyleId.none())
+            v.text("stats", "${s.g.nodes.len()} entities  ·  ${s.g.edges.len()} edges  ·  ${s.g.n_facts} facts  ·  ${s.g.findings.len()} findings", dim_st)
+            v.button("fit", "Fit", Msg.Fit)
+            v.button("expand", "Expand", Msg.Expand)
+            v.button("clear", "Clear", Msg.Clear)
+        }
+        v.row("body", ui.Box { h: .Fill }) { mut v =>
+            // ---- left: findings ----
+            v.col("left", ui.Box { w: .Fixed(LEFT_W), h: .Fill, gap: 6.0, style: panel_st }) { mut v =>
+                v.text("fh", "FINDINGS", head_st)
+                v.text("vcount", "visible: ${s.vis.len()} nodes / ${s.vis_e.len()} edges", dim_st)
+                v.scroll("flist", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+                    v.button("fall", "All findings", Msg.Focus { i: -1i32 })
+                    let i: u64 = 0u64
+                    while i < s.g.findings.len() {
+                        let f = s.g.findings[i]
+                        let mark = if s.focus == i.to_i32() { "▶ " } else { "  " }
+                        let ttl = f.title.clone()
+                        let short: str = if ttl.len() > 46u64 { ttl[0u64..46u64].clone() } else { ttl.clone() }
+                        v.button("f${i}", "${mark}[${f.sev}] ${short}", Msg.Focus { i: i.to_i32() })
+                        i += 1u64
+                    }
+                }
+            }
+            // ---- center: timeline map ----
+            v.col("map", ui.Box { w: .Fixed(MAP_W), h: .Fixed(MAP_H), style: map_st }) { mut v =>
+                v.text("trange", "  ${forse.core.iso_utc(s.t0)}   →   ${forse.core.iso_utc(s.t0 + s.tspan)}", dim_st)
+                let ti: u64 = 0u64
+                while ti < TILES {
+                    let ty = ti.to_f32() * TILE_H
+                    v.canvas("tile${ti}", ui.Size { w: MAP_W, h: TILE_H }) { mut c, _tm =>
+                        paint_tile(mut c, s, ty)
+                    }
+                    ti += 1u64
+                }
+            }
+            v.on_input { move ev =>
+                if ev.kind is .Down { button, clicks } {
+                    if button is .Left {
+                        .Send(Msg.Ptr { k: 0u8, x: (ev.x * 4.0).to_i32(), y: ((ev.y - HEAD_H) * 4.0).to_i32(), dx: 0i32, dy: 0i32 })
+                    } else {
+                        .Pass
+                    }
+                } else if ev.kind is .Move {
+                    .Send(Msg.Ptr { k: 1u8, x: (ev.x * 4.0).to_i32(), y: ((ev.y - HEAD_H) * 4.0).to_i32(), dx: 0i32, dy: 0i32 })
+                } else if ev.kind is .Up { button } {
+                    .Send(Msg.Ptr { k: 2u8, x: (ev.x * 4.0).to_i32(), y: ((ev.y - HEAD_H) * 4.0).to_i32(), dx: 0i32, dy: 0i32 })
+                } else if ev.kind is .Wheel { dx, dy, precise } {
+                    .Send(Msg.Ptr { k: 3u8, x: (ev.x * 4.0).to_i32(), y: ((ev.y - HEAD_H) * 4.0).to_i32(), dx: (dx * 4.0).to_i32(), dy: (dy * 4.0).to_i32() })
+                } else {
+                    .Pass
+                }
+            }
+            // ---- right: inspector ----
+            v.col("right", ui.Box { w: .Fixed(RIGHT_W), h: .Fill, gap: 6.0, style: panel_st }) { mut v =>
+                v.text("ih", "INSPECTOR", head_st)
+                if s.sel >= 0i32 {
+                    let nd = s.g.nodes[s.sel.to_u64()]
+                    v.text("ik", "${nd.kind}", ui.StyleId.none())
+                    v.text("il", nd.label.clone(), ui.StyleId.none())
+                    v.text("ikey", nd.key.clone(), dim_st)
+                    v.text("ilan", "lane: ${lane_label(s, nd.lane)}", dim_st)
+                    if nd.find >= 0i32 {
+                        let f = s.g.findings[nd.find.to_u64()]
+                        v.text("ifnd", "finding: [${f.sev}] ${f.title}", ui.StyleId.none())
+                        v.text("irule", "${f.rule}  ${f.attack}", dim_st)
+                    }
+                } else if s.hover >= 0i32 {
+                    let nd = s.g.nodes[s.hover.to_u64()]
+                    v.text("ihk", "${nd.kind}", ui.StyleId.none())
+                    v.text("ihl", nd.label.clone(), ui.StyleId.none())
+                    v.text("ihlane", "lane: ${lane_label(s, nd.lane)}   (click to select)", dim_st)
+                } else {
+                    v.text("ihint", "Click a node on the map.", dim_st)
+                    v.text("ihint2", "Drag to pan, wheel to zoom.", dim_st)
+                    v.text("ihint3", "Pick a finding on the left to focus it,", dim_st)
+                    v.text("ihint4", "then Expand to grow its neighbourhood.", dim_st)
+                }
+                v.text("legend", "hard edges solid, soft dashed", dim_st)
+            }
+        }
+    }
+}
+
+fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Focus { i } => {
+            s.focus = i
+            s.expanded = Vec.new()
+            s.sel = -1i32
+            recompute(mut s)
+            fit(mut s)
+        },
+        .Fit => {
+            fit(mut s)
+        },
+        .Expand => {
+            if s.sel >= 0i32 {
+                add_unique(mut s.expanded, s.sel.to_u32())
+                recompute(mut s)
+            }
+        },
+        .Clear => {
+            s.expanded = Vec.new()
+            s.sel = -1i32
+            s.focus = -1i32
+            recompute(mut s)
+            fit(mut s)
+        },
+        .Ptr { k, x, y, dx, dy } => {
+            let fx = x.to_f32() / 4.0
+            let fy = y.to_f32() / 4.0
+            s.px = x
+            s.py = y
+            if k == 0u8 {
+                let hit = pick(s, fx, fy)
+                if hit >= 0i32 {
+                    s.sel = hit
+                }
+                s.dragging = true
+                s.drag_x = fx
+                s.drag_y = fy
+            } else if k == 1u8 {
+                if !s.dragging {
+                    s.hover = pick(s, fx, fy)
+                }
+                if s.dragging {
+                    let ddx = fx - s.drag_x
+                    let ddy = fy - s.drag_y
+                    s.drag_x = fx
+                    s.drag_y = fy
+                    let dt = (ddx.to_f64() * s.tspan.to_f64() / MAP_W.to_f64()).to_i64()
+                    s.t0 = s.t0 - dt
+                    s.row_top = s.row_top - ddy
+                }
+            } else if k == 2u8 {
+                s.dragging = false
+            } else if k == 3u8 {
+                let wdy = dy.to_f32() / 4.0
+                let mut_f = 1.0 + clampf(wdy, -20.0, 20.0) * 0.05
+                if mut_f < 0.2 {
+                    mut_f = 0.2
+                }
+                let new_span = (s.tspan.to_f64() * mut_f.to_f64()).to_i64()
+                if new_span > 1000000000i64 && new_span < 1000000000000000000i64 {
+                    let fxr = clampf(fx / MAP_W, 0.0, 1.0)
+                    let shift = ((s.tspan - new_span).to_f64() * fxr.to_f64()).to_i64()
+                    s.t0 = s.t0 + shift
+                    s.tspan = new_span
+                }
+            }
+        },
+    }
+}
+
+priv fn clampf(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let argv = std.os.args()
+    if argv.len() < 1u64 {
+        return 2u8
+    }
+    let dir = argv[0u64].clone()
+    let db = std.path.join(dir.clone(), "case.db")
+    provide { std.sys.Host } {
+        let rc = try {
+            provide { sql.sqlite.Open(db, .{}) } {
+                let g = load_graph(dir.clone())?
+                let st = State {
+                    g,
+                    t0: 0i64,
+                    tspan: 86400000000000i64,
+                    row_top: 0.0,
+                    sel: -1i32,
+                    focus: -1i32,
+                    expanded: Vec.new(),
+                    vis: Vec.new(),
+                    vis_e: Vec.new(),
+                    row_of: Vec.new(),
+                    lane_h: 24.0,
+                    dragging: false,
+                    drag_x: 0.0,
+                    drag_y: 0.0,
+                    hover: -1i32,
+                    px: 0i32,
+                    py: 0i32,
+                }
+                let title = "FORSe Studio — ${st.g.case_name}"
+                recompute(mut st)
+                fit(mut st)
+                provide { ui.WindowHost } {
+                    ui.app.run(title, W, H, move st, draw, on)
+                }
+            }
+        } catch {
+            _ => 2u8,
+        }
+        rc
+    }
+}
