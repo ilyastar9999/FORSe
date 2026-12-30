@@ -68,21 +68,38 @@ priv fn index_of(xs: Vec<str>, want: str) -> Option<u64> {
     .None
 }
 
-/// Rule: Security log cleared (1102) or System log cleared (104).
+/// Rule: Security log cleared (1102) or System log cleared (104). Aggregated per channel.
 priv fn rule_log_cleared() -> u64 needs { sql.Db } fails { sql.Error } {
     let n: u64 = 0u64
-    for f in facts_of_kind("win.evtx.1102".clone())? {
-        let fj = "[${f.id}]"
-        if finding_add("high", "Security event log cleared (1102)".clone(), "[\"T1070.001\"]".clone(), "corr.log_cleared".clone(), fj, f.time_ns)? {
+    let sec = facts_of_kind("win.evtx.1102".clone())?
+    if sec.len() > 0u64 {
+        let first = sec[0u64].time_ns
+        let cnt = sec.len()
+        let title = "Security event log cleared (1102) x${cnt}"
+        let id0 = sec[0u64].id
+        let fj = "[${id0}]"
+        if finding_add("high".clone(), title, "[\"T1070.001\"]".clone(), "corr.log_cleared".clone(), fj, first)? {
             n += 1u64
         }
     }
-    for f in facts_of_kind("win.evtx.104".clone())? {
+    let sys_facts = facts_of_kind("win.evtx.104".clone())?
+    let sys_n: u64 = 0u64
+    let sys_first: i64 = 0i64
+    let sys_id: i64 = 0i64
+    for f in sys_facts {
         if f.channel == "System" {
-            let fj = "[${f.id}]"
-            if finding_add("high", "System event log cleared (104)".clone(), "[\"T1070.001\"]".clone(), "corr.log_cleared".clone(), fj, f.time_ns)? {
-                n += 1u64
+            if sys_n == 0u64 {
+                sys_first = f.time_ns
+                sys_id = f.id
             }
+            sys_n += 1u64
+        }
+    }
+    if sys_n > 0u64 {
+        let title = "System event log cleared (104) x${sys_n}"
+        let fj = "[${sys_id}]"
+        if finding_add("high".clone(), title, "[\"T1070.001\"]".clone(), "corr.log_cleared".clone(), fj, sys_first)? {
+            n += 1u64
         }
     }
     n

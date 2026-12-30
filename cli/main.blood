@@ -3,7 +3,7 @@ namespace forse.cli
 
 pub const FORSE_VERSION: str = "0.1.0"
 
-const USAGE: str = "usage:\n  forse new <case-dir>\n  forse add <case-dir> <path>... [--host NAME]\n  forse analyze <case-dir>\n  forse status <case-dir>\n  forse facts <case-dir> [--kind KIND] [--limit N]\n  forse entities <case-dir> [--kind KIND] [--limit N]\n  forse edges <case-dir> [--limit N]\n  forse findings <case-dir> [--severity SEV] [--limit N]\n  forse version"
+const USAGE: str = "usage:\n  forse new <case-dir>\n  forse add <case-dir> <path>... [--host NAME]\n  forse analyze <case-dir>\n  forse status <case-dir>\n  forse facts <case-dir> [--kind KIND] [--limit N]\n  forse entities <case-dir> [--kind KIND] [--limit N]\n  forse edges <case-dir> [--limit N]\n  forse findings <case-dir> [--severity SEV] [--limit N]\n  forse timeline <case-dir> [--limit N] [--kind K] [--since ISO]\n  forse version"
 
 @derive(Copy, Eq, Show)
 pub enum CliError {
@@ -26,6 +26,7 @@ priv fn dispatch(cmd: str, argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.
         "entities" => cmd_entities(argv)?,
         "edges" => cmd_edges(argv)?,
         "findings" => cmd_findings(argv)?,
+        "timeline" => cmd_timeline(argv)?,
         "version" | "--version" => {
             say("forse ${FORSE_VERSION}")
             0u8
@@ -351,6 +352,57 @@ priv fn cmd_edges(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     for r in rows {
         let h = if r.hard != 0i64 { "hard" } else { "soft" }
         say("${r.id}  [${r.src_kind}] ${r.src_label} -${r.relation}-> [${r.dst_kind}] ${r.dst_label}  (${h} ${r.confidence})")
+    }
+    0u8
+}
+
+
+@derive(sql.Row)
+priv struct TFact {
+    id: i64
+    kind: str
+    time_ns: i64
+    attrs: str
+    channel: str
+}
+
+priv fn cmd_timeline(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sql.Db } fails { std.sys.IoError, std.Malformed, std.json.Bad, sql.Error, CliError } {
+    if argv.len() < 2u64 {
+        fail CliError.Usage
+    }
+    let dir = argv[1u64].clone()
+    let limit: i64 = 40i64
+    let kind: Option<str> = .None
+    let since: i64 = 0i64
+    let i: u64 = 2u64
+    while i < argv.len() {
+        let a = argv[i].clone()
+        if a == "--limit" {
+            limit = std.num.parse_i64(argv[i + 1u64].clone()) ?? 40i64
+            i += 2u64
+        } else if a == "--kind" {
+            kind = .Some(argv[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--since" {
+            since = forse.core.parse_iso_ns(argv[i + 1u64].clone())
+            i += 2u64
+        } else {
+            fail CliError.Usage
+        }
+    }
+    if !(forse.core.manifest_exists(dir)?) {
+        fail CliError.NotACase
+    }
+    forse.core.init_schema()?
+    let rows: Vec<TFact> = if kind is .Some(k) {
+        sql"SELECT id, kind, COALESCE(time_ns, 0) AS time_ns, attrs, COALESCE(json_extract(attrs, '$.channel'), '') AS channel FROM facts WHERE time_ns IS NOT NULL AND time_ns > ${since} AND kind = ${k} ORDER BY time_ns, id LIMIT ${limit}".query_as<TFact>()?
+    } else {
+        sql"SELECT id, kind, COALESCE(time_ns, 0) AS time_ns, attrs, COALESCE(json_extract(attrs, '$.channel'), '') AS channel FROM facts WHERE time_ns IS NOT NULL AND time_ns > ${since} ORDER BY time_ns, id LIMIT ${limit}".query_as<TFact>()?
+    }
+    for r in rows {
+        let ts = forse.core.iso_utc(r.time_ns)
+        let sm = forse.core.evtx_summary(r.attrs.clone())
+        say("${ts}  ${r.kind}  ${sm}")
     }
     0u8
 }

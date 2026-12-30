@@ -1,0 +1,35 @@
+/// UTC time formatting for CLI/UI projections.
+namespace forse.core
+
+priv fn pad2(v: u64) -> str {
+    if v < 10u64 { "0${v}" } else { "${v}" }
+}
+
+/// `YYYY-MM-DDTHH:MM:SS.mmmZ` from Unix nanoseconds (negative -> epoch).
+pub fn iso_utc(ns: i64) -> str {
+    if ns <= 0i64 {
+        return "-".clone()
+    }
+    let total_s = (ns / 1_000_000_000i64).to_u64()
+    let ms = ((ns % 1_000_000_000i64) / 1_000_000i64).to_u64()
+    let days = total_s / 86400u64
+    let sod = total_s % 86400u64
+    let z = days + 719468u64
+    let era = z / 146097u64
+    let doe = z % 146097u64
+    let yoe = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let y = yoe + era * 400u64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let dd = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let mo = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let yy = if mo <= 2u64 { y + 1u64 } else { y }
+    let m3 = if ms < 10u64 { "00${ms}" } else if ms < 100u64 { "0${ms}" } else { "${ms}" }
+    "${yy}-${pad2(mo)}-${pad2(dd)}T${pad2(sod / 3600u64)}:${pad2((sod % 3600u64) / 60u64)}:${pad2(sod % 60u64)}.${m3}Z"
+}
+
+test "iso_utc formats" {
+    assert iso_utc(1550070892409734400i64) == "2019-02-13T15:14:52.409Z"
+    assert iso_utc(0i64) == "-"
+    assert iso_utc(1600357912775296200i64) == "2020-09-17T15:51:52.775Z"
+}

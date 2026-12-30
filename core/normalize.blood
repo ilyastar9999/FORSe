@@ -214,6 +214,40 @@ priv fn user_entity(host: str, host_id: i64, pairs: Vec<Pair>, sid_field: str, u
     (id, .Some(id), neu)
 }
 
+
+/// One-line human summary of an EVTX fact: the most telling EventData fields.
+pub fn evtx_summary(attrs_json: str) -> str {
+    let pairs = pairs_of(attrs_json)
+    let out = std.bytes.Bytes.new()
+    let keys: Vec<str> = Vec.new()
+    keys.push("TargetUserName".clone())
+    keys.push("SubjectUserName".clone())
+    keys.push("NewProcessName".clone())
+    keys.push("ImagePath".clone())
+    keys.push("ServiceName".clone())
+    keys.push("LogonType".clone())
+    keys.push("IpAddress".clone())
+    keys.push("TaskName".clone())
+    keys.push("ShareName".clone())
+    keys.push("WorkstationName".clone())
+    let k: u64 = 0u64
+    while k < keys.len() {
+        let key = keys[k].clone()
+        match pv(pairs.clone(), key.clone()) {
+            .Some(v) => {
+                if out.len() > 0u64 {
+                    out.push_str(" ")
+                }
+                out.push_str("${key}=${v}")
+            },
+            .None => {},
+        }
+        k += 1u64
+    }
+    let s = out.to_str() ?? ""
+    s
+}
+
 /// Normalize all EVTX facts of the case into entities and edges.
 pub fn analyze_evtx() -> NormStats needs { sql.Db } fails { sql.Error } {
     let facts = sql"SELECT id, kind, attrs, COALESCE(time_ns, 0) AS time_ns FROM facts WHERE kind LIKE 'win.evtx.%' ORDER BY id".query_as<EvtxFact>()?
