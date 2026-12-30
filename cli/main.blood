@@ -1,0 +1,271 @@
+/// FORSe command line: case management over forse.core.
+namespace forse.cli
+
+pub const FORSE_VERSION: str = "0.1.0"
+
+const USAGE: str = "usage:\n  forse new <case-dir>\n  forse add <case-dir> <path>... [--host NAME]\n  forse status <case-dir>\n  forse facts <case-dir> [--kind KIND] [--limit N]\n  forse version"
+
+@derive(Copy, Eq, Show)
+pub enum CliError {
+    Usage,
+    Locked,
+    NotACase,
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${line}\n") ?? ()
+}
+
+priv fn dispatch(cmd: str, argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sql.Db } fails { std.sys.IoError, std.Malformed, std.json.Bad, sql.Error, CliError } {
+    match cmd {
+        "new" => cmd_new(argv)?,
+        "add" => cmd_add(argv)?,
+        "status" => cmd_status(argv)?,
+        "facts" => cmd_facts(argv)?,
+        "version" | "--version" => {
+            say("forse ${FORSE_VERSION}")
+            0u8
+        }
+        _ => fail CliError.Usage,
+    }
+}
+
+priv fn cmd_new(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sql.Db } fails { std.sys.IoError, std.Malformed, std.json.Bad, sql.Error, CliError } {
+    if argv.len() < 2u64 {
+        fail CliError.Usage
+    }
+    let dir = argv[1u64].clone()
+    let created = prep_case(dir)?
+    let m = forse.core.manifest_load(dir)?
+    if created {
+        say("created case ${m.name} (${dir})")
+    } else {
+        say("opened case ${m.name} (${dir})")
+    }
+    0u8
+}
+
+priv fn cmd_add(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sql.Db } fails { std.sys.IoError, std.Malformed, std.json.Bad, sql.Error, CliError } {
+    if argv.len() < 3u64 {
+        fail CliError.Usage
+    }
+    let dir = argv[1u64].clone()
+    let paths: Vec<str> = Vec.new()
+    let host: Option<str> = .None
+    let i: u64 = 2u64
+    while i < argv.len() {
+        let a = argv[i].clone()
+        if a == "--host" {
+            if i + 1u64 >= argv.len() {
+                fail CliError.Usage
+            }
+            host = .Some(argv[i + 1u64].clone())
+            i += 2u64
+        } else {
+            paths.push(a)
+            i += 1u64
+        }
+    }
+    if paths.is_empty() {
+        fail CliError.Usage
+    }
+    let _created = prep_case(dir)?
+    let .Some(lk) = forse.core.try_lock_case(dir)? else { fail CliError.Locked }
+    defer std.sys.Fs.Lock.release(move lk)
+
+    let files: Vec<str> = Vec.new()
+    for p in paths {
+        let found = forse.core.walk_files(p)?
+        for f in found {
+            files.push(f.clone())
+        }
+    }
+    let added: u64 = 0
+    let skipped: u64 = 0
+    for f in files {
+        let (sha, size) = forse.core.sha256_file(f)?
+        let existing = forse.core.evidence_id_by_sha(sha)?
+        if existing is .Some(_id) {
+            say("skip   ${f}")
+            skipped += 1u64
+        } else {
+            let det = forse.core.detect_path(f)?
+            let eid = forse.core.insert_evidence(sha, size, f, det.format.as_str(), host)?
+            let _ = forse.core.insert_coverage(
+                eid,
+                "admit@0.1.0",
+                "ok",
+                "format=${det.format.as_str()} (by ${det.how})",
+            )?
+            let short = sha[0u64..12u64].clone()
+            say("added  ${size}  ${det.format.as_str()}  by ${det.how}  ${short}  ${f}")
+            added += 1u64
+        }
+    }
+    say("added ${added}, skipped ${skipped}")
+    0u8
+}
+
+priv fn cmd_status(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sql.Db } fails { std.sys.IoError, std.Malformed, std.json.Bad, sql.Error, CliError } {
+    if argv.len() < 2u64 {
+        fail CliError.Usage
+    }
+    let dir = argv[1u64].clone()
+    if !(forse.core.manifest_exists(dir)?) {
+        fail CliError.NotACase
+    }
+    let m = forse.core.manifest_load(dir)?
+    forse.core.init_schema()?
+    let c = forse.core.counts()?
+    say("case ${m.name} | schema ${m.schema_version} | forse ${m.forse} | ${dir}")
+    say("evidence ${c.evidence} (${c.bytes} bytes) | facts ${c.facts} | entities ${c.entities} | edges ${c.edges} | findings ${c.findings} | coverage errors ${c.coverage_errors}")
+    let rows = forse.core.list_evidence()?
+    if rows.len() > 0u64 {
+        say("   ID  FORMAT          SIZE  SHA256        HOST              PATH")
+        for r in rows {
+            let h = r.host_hint ?? "-"
+            let short = r.sha256[0u64..12u64].clone()
+            say("${r.id}  ${r.format}  ${r.size}  ${short}  ${h}  ${r.path}")
+        }
+    }
+    0u8
+}
+
+priv fn cmd_facts(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sql.Db } fails { std.sys.IoError, std.Malformed, std.json.Bad, sql.Error, CliError } {
+    if argv.len() < 2u64 {
+        fail CliError.Usage
+    }
+    let dir = argv[1u64].clone()
+    let kind: Option<str> = .None
+    let limit: i64 = 50i64
+    let i: u64 = 2u64
+    while i < argv.len() {
+        let a = argv[i].clone()
+        if a == "--kind" {
+            if i + 1u64 >= argv.len() {
+                fail CliError.Usage
+            }
+            kind = .Some(argv[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--limit" {
+            if i + 1u64 >= argv.len() {
+                fail CliError.Usage
+            }
+            limit = std.num.parse_i64(argv[i + 1u64].clone()) ?? 50i64
+            i += 2u64
+        } else {
+            fail CliError.Usage
+        }
+    }
+    if !(forse.core.manifest_exists(dir)?) {
+        fail CliError.NotACase
+    }
+    forse.core.init_schema()?
+    let rows = forse.core.facts_list(kind, limit)?
+    if rows.is_empty() {
+        say("no facts (parsers arrive in phase F1)")
+    } else {
+        for r in rows {
+            let t = if r.time_ns is .Some(v) { "${v}" } else { "-" }
+            say("${r.id}  ${r.kind}  ${t}  ${r.confidence}  ${r.locator}  ${r.plugin}")
+        }
+    }
+    0u8
+}
+
+/// Create the case directory and manifest if missing; returns true when created.
+priv fn prep_case(dir: str) -> bool needs { std.sys.Fs, std.sys.Clock, sql.Db } fails { std.sys.IoError, std.Malformed, std.json.Bad, sql.Error } {
+    forse.core.ensure_case_dirs(dir)?
+    let exists = forse.core.manifest_exists(dir)?
+    if !exists {
+        let m = forse.core.new_manifest(dir)
+        forse.core.manifest_save(dir, m)?
+    }
+    forse.core.init_schema()?
+    let _ = forse.core.kv_set("schema_version", "1")?
+    let _ = forse.core.kv_set("case_name", forse.core.basename(dir))?
+    !exists
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let argv = std.os.args()
+    if argv.len() < 1u64 {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2u8
+    }
+    let cmd = argv[0u64].clone()
+    if cmd == "help" || cmd == "-h" || cmd == "--help" {
+        std.sys.Stdio.write_out("${USAGE}\n") ?? ()
+        return 0u8
+    }
+    if cmd == "version" || cmd == "--version" {
+        std.sys.Stdio.write_out("forse ${FORSE_VERSION}\n") ?? ()
+        return 0u8
+    }
+    if argv.len() < 2u64 {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2u8
+    }
+    let dir = argv[1u64].clone()
+    provide { std.sys.Host } {
+        let ready: bool = if cmd == "new" || cmd == "add" {
+            try {
+                forse.core.ensure_case_dirs(dir)?
+                true
+            } catch {
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("io error: ${path}: ${kind}")
+                    false
+                }
+            }
+        } else {
+            forse.core.manifest_exists(dir) ?? false
+        }
+        if !ready {
+            std.sys.Stdio.eprintln("error: not a case directory: ${dir}")
+            return 1u8
+        }
+        let db = std.path.join(dir, "case.db")
+        try {
+            provide { sql.sqlite.Open(db, .{}) } {
+            try {
+                dispatch(cmd, argv)?
+            } catch {
+                CliError.Usage => {
+                    std.sys.Stdio.eprintln(USAGE)
+                    2u8
+                },
+                CliError.Locked => {
+                    std.sys.Stdio.eprintln("error: case is already open in another process (lock held)")
+                    1u8
+                },
+                CliError.NotACase => {
+                    std.sys.Stdio.eprintln("error: not a case directory: ${dir}")
+                    1u8
+                },
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("io error: ${path}: ${kind}")
+                    1u8
+                },
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("error: malformed text")
+                    1u8
+                },
+                std.json.Bad { .. } => {
+                    std.sys.Stdio.eprintln("error: bad json")
+                    1u8
+                },
+                sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => {
+                    std.sys.Stdio.eprintln("error: database error")
+                    1u8
+                },
+            }
+            }
+        } catch {
+            sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => {
+                std.sys.Stdio.eprintln("error: cannot open case database")
+                1u8
+            },
+        }
+    }
+}

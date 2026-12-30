@@ -1,0 +1,263 @@
+/// Evidence pointers (`ev:` URIs) and fact identity.
+namespace forse.core
+
+@derive(Copy, Eq, Show)
+pub enum EvidenceRefError {
+    Prefix,
+    Sha,
+    Off,
+    Num,
+    Trailing,
+}
+
+/// Pointer into the bytes of an evidence file:
+/// `ev:sha256:<64hex>/off=0x<hex>[:len=0x<hex>][#<decoder>][@<locator>]`.
+@derive(Show)
+pub struct EvidenceRef {
+    pub sha256: str
+    pub off: u64
+    pub len: Option<u64>
+    pub decoder: Option<str>
+    pub locator: Option<str>
+}
+
+/// Lowercase hex of a u64 without leading zeros (`0` for zero).
+pub fn hex_u64(x: u64) -> str {
+    if x == 0u64 {
+        return "0"
+    }
+    let buf: [u8; 16] = [0u8; 16]
+    let n: u64 = 0
+    let v = x
+    while v > 0u64 {
+        let d: u8 = (v & 15u64).to_u8()
+        buf[n] = if d < 10u8 { '0' + d } else { 'a' + (d - 10u8) }
+        n += 1
+        v = v >> 4u64
+    }
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let k = n
+    while k > 0u64 {
+        k -= 1
+        out.push_byte(buf[k])
+    }
+    out.to_str() ?? "0"
+}
+
+priv fn hex_value(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u64())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a').to_u64() + 10u64)
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A').to_u64() + 10u64)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hex_u64(s: str) -> u64 fails { EvidenceRefError } {
+    let n = s.len()
+    let start: u64 = if n >= 2u64 && s.byte(0) == '0' && (s.byte(1) == 'x' || s.byte(1) == 'X') {
+        2u64
+    } else {
+        0u64
+    }
+    if start >= n {
+        fail EvidenceRefError.Num
+    }
+    let v: u64 = 0
+    let i = start
+    while i < n {
+        let d: u64 = match hex_value(s.byte(i)) {
+            .Some(x) => x,
+            .None => fail EvidenceRefError.Num,
+        }
+        if v > (std.u64.MAX >> 4u64) {
+            fail EvidenceRefError.Num
+        }
+        v = v * 16u64 + d
+        i += 1
+    }
+    v
+}
+
+pub fn EvidenceRef.new(sha256: str, off: u64) -> EvidenceRef {
+    EvidenceRef { sha256: sha256.clone(), off, len: .None, decoder: .None, locator: .None }
+}
+
+pub fn EvidenceRef.with_len(r: EvidenceRef, len: u64) -> EvidenceRef {
+    EvidenceRef {
+        sha256: r.sha256.clone(),
+        off: r.off,
+        len: .Some(len),
+        decoder: r.decoder.clone(),
+        locator: r.locator.clone(),
+    }
+}
+
+pub fn EvidenceRef.with_decoder(r: EvidenceRef, decoder: str, locator: str) -> EvidenceRef {
+    EvidenceRef {
+        sha256: r.sha256.clone(),
+        off: r.off,
+        len: r.len,
+        decoder: .Some(decoder.clone()),
+        locator: .Some(locator.clone()),
+    }
+}
+
+pub fn EvidenceRef.to_uri(r: EvidenceRef) -> str {
+    let out = "ev:sha256:${r.sha256}/off=0x${hex_u64(r.off)}"
+    if r.len is .Some(l) {
+        out.push(":len=0x")
+        out.push(hex_u64(l))
+    }
+    if r.decoder is .Some(d) {
+        out.push("#")
+        out.push(d)
+    }
+    if r.locator is .Some(loc) {
+        out.push("@")
+        out.push(loc)
+    }
+    out
+}
+
+pub fn EvidenceRef.parse(s: str) -> EvidenceRef fails { EvidenceRefError } {
+    let pfx = "ev:sha256:"
+    if !s.starts_with(pfx) {
+        fail EvidenceRefError.Prefix
+    }
+    let sha_start: u64 = 10u64
+    if s.len() < sha_start + 64u64 {
+        fail EvidenceRefError.Sha
+    }
+    let j = sha_start
+    while j < sha_start + 64u64 {
+        if !std.text.is_ascii_hexdigit(s.byte(j)) {
+            fail EvidenceRefError.Sha
+        }
+        j += 1
+    }
+    let sha = std.text.ascii_lower_str(s[sha_start..sha_start + 64u64].clone())
+    let rest = sha_start + 64u64
+    if !s[rest..].starts_with("/off=") {
+        fail EvidenceRefError.Off
+    }
+    let p = rest + 5u64
+    let e = p
+    while e < s.len() && s.byte(e) != ':' && s.byte(e) != '#' && s.byte(e) != '@' {
+        e += 1
+    }
+    let off = parse_hex_u64(s[p..e])?
+    let len: Option<u64> = .None
+    let decoder: Option<str> = .None
+    let locator: Option<str> = .None
+    let k = e
+    if k < s.len() && s.byte(k) == ':' {
+        if !s[k..].starts_with(":len=") {
+            fail EvidenceRefError.Num
+        }
+        let p2 = k + 5u64
+        let e2 = p2
+        while e2 < s.len() && s.byte(e2) != '#' && s.byte(e2) != '@' {
+            e2 += 1
+        }
+        len = .Some(parse_hex_u64(s[p2..e2])?)
+        k = e2
+    }
+    if k < s.len() && s.byte(k) == '#' {
+        let p3 = k + 1u64
+        let e3 = p3
+        while e3 < s.len() && s.byte(e3) != '@' {
+            e3 += 1
+        }
+        if e3 == p3 {
+            fail EvidenceRefError.Trailing
+        }
+        decoder = .Some(s[p3..e3].clone())
+        k = e3
+    }
+    if k < s.len() && s.byte(k) == '@' {
+        let p4 = k + 1u64
+        if p4 >= s.len() {
+            fail EvidenceRefError.Trailing
+        }
+        locator = .Some(s[p4..].clone())
+        k = s.len()
+    }
+    if k != s.len() {
+        fail EvidenceRefError.Trailing
+    }
+    EvidenceRef { sha256: sha, off, len, decoder, locator }
+}
+
+/// Deterministic fact identity: sha256(evidence_sha || locator || kind || plugin@ver).
+pub fn fact_key(evidence_sha: str, locator: str, kind: str, plugin: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(std.text.ascii_lower_str(evidence_sha))
+    b.push_byte(0x1fu8)
+    b.push_str(locator)
+    b.push_byte(0x1fu8)
+    b.push_str(kind)
+    b.push_byte(0x1fu8)
+    b.push_str(plugin)
+    std.enc.hex_str(std.crypto.sha256(b.view_of()))
+}
+
+test "hex_u64 formats" {
+    assert hex_u64(0u64) == "0"
+    assert hex_u64(0x8fc0u64) == "8fc0"
+    assert hex_u64(0x1a2c4u64) == "1a2c4"
+    assert hex_u64(std.u64.MAX) == "ffffffffffffffff"
+}
+
+test "evidence uri display matches spec" {
+    let sha = "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12"
+    let r = EvidenceRef.new(sha, 0x8fc0u64).with_decoder("evtx.record", "118")
+    assert r.to_uri() == "ev:sha256:${sha}/off=0x8fc0#evtx.record@118"
+    let r2 = EvidenceRef.new(sha, 0x1a2c4u64).with_len(0x100u64).with_decoder("pe.header", "0")
+    assert r2.to_uri() == "ev:sha256:${sha}/off=0x1a2c4:len=0x100#pe.header@0"
+    let r3 = EvidenceRef.new(sha, 0x1c7e2u64).with_decoder("pcap.tls.client_hello", "flow=C7f1")
+    assert r3.to_uri() == "ev:sha256:${sha}/off=0x1c7e2#pcap.tls.client_hello@flow=C7f1"
+    let r4 = EvidenceRef.new(sha, 0x10u64)
+    assert r4.to_uri() == "ev:sha256:${sha}/off=0x10"
+}
+
+test "evidence uri roundtrip" {
+    let sha = "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12"
+    let s1 = "ev:sha256:${sha}/off=0x8fc0#evtx.record@118"
+    let s2 = "ev:sha256:${sha}/off=0x1a2c4:len=0x100#pe.header@0"
+    let s3 = "ev:sha256:${sha}/off=0x1000000:len=0x1000#mem.page@pfn=4096"
+    let s4 = "ev:sha256:${sha}/off=0x10"
+    for s in [s1.clone(), s2.clone(), s3.clone(), s4.clone()] {
+        let r = EvidenceRef.parse(s)?
+        assert r.to_uri() == s
+    }
+    let r = EvidenceRef.parse(s2)?
+    assert r.off == 0x1a2c4u64
+    assert (r.len ?? 0u64) == 0x100u64
+    assert (r.decoder ?? "") == "pe.header"
+    assert (r.locator ?? "") == "0"
+}
+
+test "evidence uri rejects garbage" {
+    let sha = "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12"
+    assert (try EvidenceRef.parse("vv:sha256:${sha}/off=0x1")) is .Err(EvidenceRefError.Prefix)
+    assert (try EvidenceRef.parse("ev:sha256:xyz/off=0x1")) is .Err(EvidenceRefError.Sha)
+    assert (try EvidenceRef.parse("ev:sha256:${sha}")) is .Err(EvidenceRefError.Off)
+    assert (try EvidenceRef.parse("ev:sha256:${sha}/off=zz")) is .Err(EvidenceRefError.Num)
+    assert (try EvidenceRef.parse("ev:sha256:${sha}/off=0x10#")) is .Err(EvidenceRefError.Trailing)
+}
+
+test "fact key deterministic and sensitive" {
+    let sha = "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12"
+    let a = fact_key(sha, "evtx.record@118", "win.evtx.7045", "win.evtx@0.1.0")
+    let b = fact_key(sha, "evtx.record@118", "win.evtx.7045", "win.evtx@0.1.0")
+    let c = fact_key(sha, "evtx.record@119", "win.evtx.7045", "win.evtx@0.1.0")
+    let d = fact_key(sha, "evtx.record@118", "win.evtx.7045", "win.evtx@0.1.1")
+    assert a == b
+    assert a != c
+    assert a != d
+    assert a.len() == 64u64
+}

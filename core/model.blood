@@ -1,0 +1,97 @@
+/// Time basis, confidence and severity of forensic claims.
+namespace forse.core
+
+/// Where a timestamp comes from. Only `Source`/`FileMftSi`/`FileMftFn`/`Derived` take part
+/// in the default timeline; `Untrusted` and `Unknown` never do.
+@derive(Copy, Eq, Show)
+pub enum TimeBasis {
+    Source,
+    FileMftSi,
+    FileMftFn,
+    Derived,
+    Untrusted,
+    Unknown,
+}
+
+pub fn TimeBasis.as_str(b: TimeBasis) -> str {
+    match b {
+        .Source => "source",
+        .FileMftSi => "file_mft_si",
+        .FileMftFn => "file_mft_fn",
+        .Derived => "derived",
+        .Untrusted => "untrusted",
+        .Unknown => "unknown",
+    }
+}
+
+pub fn TimeBasis.in_timeline(b: TimeBasis) -> bool {
+    match b {
+        .Source => true,
+        .FileMftSi => true,
+        .FileMftFn => true,
+        .Derived => true,
+        .Untrusted => false,
+        .Unknown => false,
+    }
+}
+
+/// Confidence of an edge: hard (exact identifier, 1.0) or soft (heuristic score).
+@derive(Copy, Show)
+pub enum Confidence {
+    Hard,
+    Soft(f32),
+}
+
+pub fn Confidence.value(c: Confidence) -> f32 {
+    match c {
+        .Hard => 1.0f32,
+        .Soft(s) => std.num.max(0.0f32, std.num.min(s, 1.0f32)),
+    }
+}
+
+pub fn Confidence.is_hard(c: Confidence) -> bool {
+    match c {
+        .Hard => true,
+        .Soft(_) => false,
+    }
+}
+
+@derive(Copy, Eq, Ord, Show)
+pub enum Severity {
+    Info,
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+pub fn Severity.as_str(s: Severity) -> str {
+    match s {
+        .Info => "info",
+        .Low => "low",
+        .Medium => "medium",
+        .High => "high",
+        .Critical => "critical",
+    }
+}
+
+test "time basis timeline rule" {
+    assert TimeBasis.Source.in_timeline()
+    assert TimeBasis.FileMftSi.in_timeline()
+    assert !TimeBasis.Untrusted.in_timeline()
+    assert !TimeBasis.Unknown.in_timeline()
+    assert TimeBasis.Source.as_str() == "source"
+}
+
+test "confidence values" {
+    assert Confidence.Hard.value() == 1.0f32
+    assert Confidence.Hard.is_hard()
+    assert Confidence.Soft(0.7f32).value() == 0.7f32
+    assert Confidence.Soft(2.0f32).value() == 1.0f32
+    assert !Confidence.Soft(0.7f32).is_hard()
+}
+
+test "severity ordering" {
+    assert Severity.Info < Severity.Critical
+    assert Severity.High.as_str() == "high"
+}

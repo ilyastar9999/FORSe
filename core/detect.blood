@@ -1,0 +1,216 @@
+/// Evidence format detection: byte signatures first, then extension.
+namespace forse.core
+
+@derive(Copy, Eq, Show)
+pub enum Format {
+    Evtx,
+    RegistryHive,
+    Pcap,
+    Pcapng,
+    Ewf,
+    Zip,
+    SevenZip,
+    Gzip,
+    Sqlite,
+    Pe,
+    Elf,
+    Lime,
+    CrashDump,
+    Hiberfil,
+    Mft,
+    Prefetch,
+    Json,
+    Text,
+    Unknown,
+}
+
+pub fn Format.as_str(f: Format) -> str {
+    match f {
+        .Evtx => "evtx",
+        .RegistryHive => "registry_hive",
+        .Pcap => "pcap",
+        .Pcapng => "pcapng",
+        .Ewf => "ewf",
+        .Zip => "zip",
+        .SevenZip => "7z",
+        .Gzip => "gzip",
+        .Sqlite => "sqlite",
+        .Pe => "pe",
+        .Elf => "elf",
+        .Lime => "lime",
+        .CrashDump => "crash_dump",
+        .Hiberfil => "hiberfil",
+        .Mft => "mft",
+        .Prefetch => "prefetch",
+        .Json => "json",
+        .Text => "text",
+        .Unknown => "unknown",
+    }
+}
+
+@derive(Eq, Show)
+pub struct Detected {
+    pub format: Format
+    /// How the format was established: `signature`, `extension` or `none`.
+    pub how: str
+}
+
+/// Byte-signature check over the first bytes of an evidence file.
+pub fn detect_bytes(head: [u8]) -> Option<Format> {
+    if std.bytes.starts_with(head, b"ElfFile\0") {
+        return .Some(Format.Evtx)
+    }
+    if std.bytes.starts_with(head, b"regf") {
+        return .Some(Format.RegistryHive)
+    }
+    if std.bytes.starts_with(head, b"EVF\x09\x0d\x0a\xff\x00") {
+        return .Some(Format.Ewf)
+    }
+    if std.bytes.starts_with(head, [0xd4u8, 0xc3u8, 0xb2u8, 0xa1u8])
+        || std.bytes.starts_with(head, [0xa1u8, 0xb2u8, 0xc3u8, 0xd4u8])
+        || std.bytes.starts_with(head, [0x4du8, 0x3cu8, 0xb2u8, 0xa1u8])
+        || std.bytes.starts_with(head, [0xa1u8, 0xb2u8, 0x3cu8, 0x4du8])
+    {
+        return .Some(Format.Pcap)
+    }
+    if std.bytes.starts_with(head, [0x0au8, 0x0du8, 0x0du8, 0x0au8]) {
+        return .Some(Format.Pcapng)
+    }
+    if std.bytes.starts_with(head, b"EMiL") {
+        return .Some(Format.Lime)
+    }
+    if std.bytes.starts_with(head, b"PAGEDU64") || std.bytes.starts_with(head, b"PAGEDUMP") {
+        return .Some(Format.CrashDump)
+    }
+    if std.bytes.starts_with(head, b"hibr") {
+        return .Some(Format.Hiberfil)
+    }
+    if std.bytes.starts_with(head, b"FILE") {
+        return .Some(Format.Mft)
+    }
+    if std.bytes.starts_with(head, b"MAM\x04") {
+        return .Some(Format.Prefetch)
+    }
+    if head.len() >= 8u64 && std.bytes.starts_with(head[4u64..8u64], b"SCCA") {
+        return .Some(Format.Prefetch)
+    }
+    if std.bytes.starts_with(head, b"SQLite format 3\0") {
+        return .Some(Format.Sqlite)
+    }
+    if std.bytes.starts_with(head, b"PK\x03\x04")
+        || std.bytes.starts_with(head, b"PK\x05\x06")
+        || std.bytes.starts_with(head, b"PK\x07\x08")
+    {
+        return .Some(Format.Zip)
+    }
+    if std.bytes.starts_with(head, b"7z\xbc\xaf\x27\x1c") {
+        return .Some(Format.SevenZip)
+    }
+    if std.bytes.starts_with(head, [0x1fu8, 0x8bu8]) {
+        return .Some(Format.Gzip)
+    }
+    if std.bytes.starts_with(head, b"\x7fELF") {
+        return .Some(Format.Elf)
+    }
+    if std.bytes.starts_with(head, b"MZ") {
+        return .Some(Format.Pe)
+    }
+    .None
+}
+
+priv fn extension_of(path: str) -> Option<str> {
+    let dot = std.bytes.rfind_byte(path, '.')
+    let slash = std.bytes.rfind_byte(path, '/')
+    let n = path.len()
+    let .Some(d) = dot else { return .None }
+    if d + 1u64 >= n {
+        return .None
+    }
+    if slash is .Some(sl) {
+        if sl > d {
+            return .None
+        }
+    }
+    .Some(std.text.ascii_lower_str(path[d + 1u64..n].clone()))
+}
+
+priv fn ext_format(ext: str) -> Option<Format> {
+    match ext {
+        "evtx" => .Some(Format.Evtx),
+        "hive" | "hiv" => .Some(Format.RegistryHive),
+        "pcap" => .Some(Format.Pcap),
+        "pcapng" => .Some(Format.Pcapng),
+        "e01" | "ex01" | "l01" => .Some(Format.Ewf),
+        "zip" => .Some(Format.Zip),
+        "7z" => .Some(Format.SevenZip),
+        "gz" => .Some(Format.Gzip),
+        "sqlite" | "sqlite3" | "db" => .Some(Format.Sqlite),
+        "pf" => .Some(Format.Prefetch),
+        "dmp" => .Some(Format.CrashDump),
+        "json" | "jsonl" => .Some(Format.Json),
+        "txt" | "log" | "csv" | "tsv" => .Some(Format.Text),
+        "exe" | "dll" | "sys" => .Some(Format.Pe),
+        _ => .None,
+    }
+}
+
+/// Detect the format of a file: signature first, then extension.
+priv fn read_head(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    let want: u64 = if st.len < 128u64 { st.len } else { 128u64 }
+    if want == 0u64 {
+        return Vec.new()
+    }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.read_exact_at(fd, 0u64, want)?
+}
+
+pub fn detect_path(path: str) -> Detected needs { std.sys.Fs } fails { std.sys.IoError } {
+    let head = read_head(path)?
+    if detect_bytes(head.view_of()) is .Some(f) {
+        return Detected { format: f, how: "signature" }
+    }
+    if extension_of(path) is .Some(ext) {
+        if ext_format(ext) is .Some(f2) {
+            return Detected { format: f2, how: "extension" }
+        }
+    }
+    Detected { format: Format.Unknown, how: "none" }
+}
+
+test "format signatures" {
+    assert detect_bytes(b"ElfFile\0xxxx") is .Some(Format.Evtx)
+    assert detect_bytes(b"regf....") is .Some(Format.RegistryHive)
+    assert detect_bytes([0xd4u8, 0xc3u8, 0xb2u8, 0xa1u8, 0u8]) is .Some(Format.Pcap)
+    assert detect_bytes([0x0au8, 0x0du8, 0x0du8, 0x0au8, 0u8]) is .Some(Format.Pcapng)
+    assert detect_bytes(b"EMiL....") is .Some(Format.Lime)
+    assert detect_bytes(b"MAM\x04....") is .Some(Format.Prefetch)
+    assert detect_bytes(b"SQLite format 3\0") is .Some(Format.Sqlite)
+    assert detect_bytes(b"EVF\x09\x0d\x0a\xff\x00") is .Some(Format.Ewf)
+    assert detect_bytes(b"hello world") is .None
+}
+
+test "detect path by signature and extension" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("forse-detect")?
+        defer t.close_quiet()
+        let p1 = t.join("a.evtx")?
+        std.sys.write_text(p1, "ElfFile\0rest")?
+        let d1 = detect_path(p1)?
+        assert d1.format is Format.Evtx
+        assert d1.how == "signature"
+
+        let p2 = t.join("blob.dat")?
+        std.sys.write_text(p2, "hello world")?
+        let d2 = detect_path(p2)?
+        assert d2.format is Format.Unknown
+        assert d2.how == "none"
+
+        let p3 = t.join("x.pf")?
+        std.sys.write_text(p3, "whatever")?
+        let d3 = detect_path(p3)?
+        assert d3.format is Format.Prefetch
+        assert d3.how == "extension"
+    }
+}

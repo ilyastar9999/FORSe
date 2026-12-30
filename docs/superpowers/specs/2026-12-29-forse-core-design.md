@@ -1,8 +1,39 @@
 # FORSe — дизайн-спецификация
 
-**Дата:** 2026-12-29
+**Дата:** 2026-12-29 (обновлено 2026-12-30: язык проекта — Blood)
 **Статус:** черновик на утверждение (после builder-check)
-**Проект:** `~/Projects/FORSe` (Rust workspace; существующая git-заглушка `forse`)
+**Проект:** `~/Projects/FORSe` (Blood workspace: `core` + `cli`; Rust-каркас Ф0 убран в `attic/rust/`)
+
+---
+
+## 0.1. Смена языка: Blood (решение владельца, 2026-12-30)
+
+Владелец выбрал язык **Blood** (https://blood-lang.org, v0.0.26, MIT, early pre-alpha,
+self-hosting компилятор в `anomalyco/blood`, устанавливается `install.sh` в `~/.blood`).
+Этот раздел главнее любых упоминаний Rust/crate/DuckDB/egui ниже по тексту:
+
+| было (Rust-план) | стало (Blood) |
+|---|---|
+| Rust workspace crates | Blood workspace: `core` (пакет `forse.core`), `cli` (пакет `forse.cli`, entry `forse.cli.main`) |
+| DuckDB (кейс) | **SQLite** через пакеты `sql` + `sql.sqlite` (движок `bsqlite`, написан на Blood); файл кейса `case.db`; массивы (attack/facts/edges/support) — JSON-текст, не SQL-массивы |
+| крейты `evtx`, `mft`, `ntfs-core`, `notatin`, `pcap-file`, `mem4n6`, … | готовых DFIR-библиотек на Blood нет → **парсеры пишем сами на Blood** (референсы: Volatility 3, libyal, MS-документация, спецификации форматов). Это и есть «своё ядро» |
+| egui/eframe/wgpu | родной **`pkg/ui`** Blood (GPU-окна; Linux: Clang 19+, Vulkan-драйвер, `wgpu-native` v29 в `/usr/local`, dev-пакеты Wayland/XCB/xkbcommon/FreeType/HarfBuzz/Fontconfig) |
+| rayon | `std.tasks` (scope/fork/race, `std.sync.*`) |
+| serde_json | `std.json` (`@derive(std.Json)`) |
+| sha2 | `std.crypto.Sha256` (есть; pre-alpha, не аудирован — для evidence-хешей ок, не для криптозащиты) |
+| wasmtime (WASM-плагины, Ф5) | отложено; модель плагинов Ф5 пересмотреть под Blood |
+| GitHub Actions ubuntu+windows | `ubuntu-latest`: `blood check && blood test && blood build forse.cli.main`; Windows-таргет Blood экспериментальный → Ф2-проверка GUI в Windows-VM, CI-windows позже |
+
+Язык-факт: `let` изменяемый по умолчанию (`let mut` нет), методы — `pub fn Type.name(x: Type, …)`,
+тесты без `needs` (`provide { std.sys.Host } { … }`), `std.os.args()[0]` — это **первый
+пользовательский аргумент** (имени программы в массиве нет), `?` требует закрыть linear
+(Fd/TempDir) через `defer … close_quiet(move fd)`.
+
+Уже сделано в Ф0 на Blood (проверено `blood check` + `blood test`, 12 тестов):
+`core/evidence.blood` (EvidenceRef URI parse/format, `fact_key`), `core/model.blood`
+(TimeBasis/Confidence/Severity), `core/detect.blood` (сигнатуры форматов + расширение),
+`core/case.blood` (SQLite-схема, evidence/coverage/факты, manifest.json, sha256_file
+чанками 1 МиБ, walk_files, лок кейса), `cli/main.blood` (`new/add/status/facts/version`).
 
 ---
 

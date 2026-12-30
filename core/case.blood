@@ -1,0 +1,267 @@
+/// Case directory, manifest, evidence admission and the SQLite case store.
+namespace forse.core
+
+/// Schema version stored in `manifest.json` and `kv`.
+pub const SCHEMA_VERSION: u64 = 1u64
+pub const FORSE_VERSION: str = "0.1.0"
+
+@derive(std.Json, Eq, Show)
+pub struct Manifest {
+    pub forse: str
+    pub schema_version: u64
+    pub name: str
+    pub created_at_ms: u64
+}
+
+@derive(sql.Row)
+pub struct EvidenceRow {
+    pub id: i64
+    pub sha256: str
+    pub size: i64
+    pub format: str
+    pub path: str
+    pub host_hint: Option<str>
+    pub status: str
+    pub added_at: str
+}
+
+@derive(sql.Row)
+pub struct FactRow {
+    pub id: i64
+    pub kind: str
+    pub time_ns: Option<i64>
+    pub locator: str
+    pub plugin: str
+    pub confidence: f64
+}
+
+pub struct Counts {
+    pub evidence: i64
+    pub bytes: i64
+    pub facts: i64
+    pub entities: i64
+    pub edges: i64
+    pub findings: i64
+    pub coverage_errors: i64
+}
+
+const SCHEMA_SQL: str = "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL); CREATE TABLE IF NOT EXISTS evidence (id INTEGER PRIMARY KEY AUTOINCREMENT, sha256 TEXT NOT NULL UNIQUE, size INTEGER NOT NULL, path TEXT NOT NULL, format TEXT NOT NULL, host_hint TEXT, added_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, status TEXT NOT NULL DEFAULT 'registered'); CREATE TABLE IF NOT EXISTS facts (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, evidence_id INTEGER NOT NULL, locator TEXT NOT NULL, time_ns INTEGER, time_basis TEXT NOT NULL, plugin TEXT NOT NULL, actor INTEGER, target INTEGER, attrs TEXT NOT NULL DEFAULT '{}', confidence REAL NOT NULL DEFAULT 1.0); CREATE INDEX IF NOT EXISTS ix_facts_kind ON facts(kind); CREATE INDEX IF NOT EXISTS ix_facts_evidence ON facts(evidence_id); CREATE TABLE IF NOT EXISTS entities (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, key TEXT NOT NULL UNIQUE, host INTEGER, label TEXT, attrs TEXT NOT NULL DEFAULT '{}'); CREATE TABLE IF NOT EXISTS edges (id INTEGER PRIMARY KEY AUTOINCREMENT, src INTEGER NOT NULL, dst INTEGER NOT NULL, relation TEXT NOT NULL, support TEXT NOT NULL DEFAULT '[]', rule TEXT, confidence REAL NOT NULL, hard INTEGER NOT NULL, t_ns INTEGER); CREATE INDEX IF NOT EXISTS ix_edges_src ON edges(src); CREATE INDEX IF NOT EXISTS ix_edges_dst ON edges(dst); CREATE TABLE IF NOT EXISTS findings (id INTEGER PRIMARY KEY AUTOINCREMENT, severity TEXT NOT NULL, title TEXT NOT NULL, attack TEXT NOT NULL DEFAULT '[]', rule TEXT NOT NULL, facts TEXT NOT NULL DEFAULT '[]', edges TEXT NOT NULL DEFAULT '[]', t_ns INTEGER, status TEXT NOT NULL DEFAULT 'new'); CREATE TABLE IF NOT EXISTS coverage (id INTEGER PRIMARY KEY AUTOINCREMENT, evidence_id INTEGER, plugin TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS marks (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, target TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP); CREATE TABLE IF NOT EXISTS vectors (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL, host_id INTEGER, principal_key TEXT, first_ns INTEGER, last_ns INTEGER); CREATE TABLE IF NOT EXISTS vector_entities (vector_id INTEGER NOT NULL, entity_id INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS entity_aliases (alias_key TEXT PRIMARY KEY, entity_id INTEGER NOT NULL);"
+
+pub fn init_schema() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(SCHEMA_SQL)?
+}
+
+pub fn kv_set(k: str, v: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO kv (k, v) VALUES (${k}, ${v}) ON CONFLICT(k) DO UPDATE SET v = excluded.v".exec()?
+}
+
+pub fn kv_get(k: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT v FROM kv WHERE k = ${k}".scalar_opt<str>()?
+}
+
+pub fn evidence_id_by_sha(sha256: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id FROM evidence WHERE sha256 = ${sha256}".scalar_opt<i64>()?
+}
+
+pub fn insert_evidence(
+    sha256: str,
+    size: i64,
+    path: str,
+    format: str,
+    host_hint: Option<str>,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    if host_hint is .Some(h) {
+        let _ = sql"INSERT INTO evidence (sha256, size, path, format, host_hint, status) VALUES (${sha256}, ${size}, ${path}, ${format}, ${h}, 'registered')".exec()?
+    } else {
+        let _ = sql"INSERT INTO evidence (sha256, size, path, format, status) VALUES (${sha256}, ${size}, ${path}, ${format}, 'registered')".exec()?
+    }
+    sql"SELECT last_insert_rowid()".scalar<i64>()?
+}
+
+pub fn insert_coverage(
+    evidence_id: i64,
+    plugin: str,
+    status: str,
+    detail: str,
+) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO coverage (evidence_id, plugin, status, detail) VALUES (${evidence_id}, ${plugin}, ${status}, ${detail})".exec()?
+}
+
+pub fn list_evidence() -> Vec<EvidenceRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, sha256, size, format, path, host_hint, status, added_at FROM evidence ORDER BY id".query_as<EvidenceRow>()?
+}
+
+pub fn counts() -> Counts needs { sql.Db } fails { sql.Error } {
+    let evidence = sql"SELECT count(*) FROM evidence".scalar<i64>()?
+    let bytes = sql"SELECT COALESCE(SUM(size), 0) FROM evidence".scalar<i64>()?
+    let facts = sql"SELECT count(*) FROM facts".scalar<i64>()?
+    let entities = sql"SELECT count(*) FROM entities".scalar<i64>()?
+    let edges = sql"SELECT count(*) FROM edges".scalar<i64>()?
+    let findings = sql"SELECT count(*) FROM findings".scalar<i64>()?
+    let coverage_errors = sql"SELECT count(*) FROM coverage WHERE status != 'ok'".scalar<i64>()?
+    Counts { evidence, bytes, facts, entities, edges, findings, coverage_errors }
+}
+
+pub fn facts_list(kind: Option<str>, limit: i64) -> Vec<FactRow> needs { sql.Db } fails { sql.Error } {
+    if kind is .Some(k) {
+        sql"SELECT id, kind, time_ns, locator, plugin, confidence FROM facts WHERE kind = ${k} ORDER BY time_ns IS NULL, time_ns, id LIMIT ${limit}".query_as<FactRow>()?
+    } else {
+        sql"SELECT id, kind, time_ns, locator, plugin, confidence FROM facts ORDER BY time_ns IS NULL, time_ns, id LIMIT ${limit}".query_as<FactRow>()?
+    }
+}
+
+/// Insert a fact if its key is new. Returns true when a row was added.
+pub fn insert_fact(
+    key: str,
+    kind: str,
+    evidence_id: i64,
+    locator: str,
+    time_ns: Option<i64>,
+    time_basis: str,
+    plugin: str,
+    attrs_json: str,
+    confidence: f64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let existing = sql"SELECT count(*) FROM facts WHERE key = ${key}".scalar<i64>()?
+    if existing > 0i64 {
+        return false
+    }
+    if time_ns is .Some(t) {
+        let _ = sql"INSERT INTO facts (key, kind, evidence_id, locator, time_ns, time_basis, plugin, attrs, confidence) VALUES (${key}, ${kind}, ${evidence_id}, ${locator}, ${t}, ${time_basis}, ${plugin}, ${attrs_json}, ${confidence})".exec()?
+    } else {
+        let _ = sql"INSERT INTO facts (key, kind, evidence_id, locator, time_basis, plugin, attrs, confidence) VALUES (${key}, ${kind}, ${evidence_id}, ${locator}, ${time_basis}, ${plugin}, ${attrs_json}, ${confidence})".exec()?
+    }
+    true
+}
+
+/// Last path component of `p` without trailing slashes.
+pub fn basename(p: str) -> str {
+    let t = p.trim()
+    let n = t.len()
+    let end = n
+    while end > 0u64 && t.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let i = end
+    while i > 0u64 && t.byte(i - 1u64) != '/' {
+        i -= 1u64
+    }
+    t[i..end].clone()
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    (t.ns / 1_000_000i64).to_u64()
+}
+
+pub fn ensure_case_dirs(dir: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.make_dir_all(std.path.join(dir, "blobs"))?
+}
+
+pub fn manifest_path(dir: str) -> str {
+    std.path.join(dir, "manifest.json")
+}
+
+pub fn manifest_exists(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(manifest_path(dir))?
+}
+
+pub fn manifest_load(dir: str) -> Manifest needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text(manifest_path(dir))?
+    std.json.decode<Manifest>(text)?
+}
+
+pub fn manifest_save(dir: str, m: Manifest) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode<Manifest>(m)
+    std.sys.write_text(manifest_path(dir), text)?
+}
+
+pub fn new_manifest(dir: str) -> Manifest needs { std.sys.Fs, std.sys.Clock } {
+    Manifest {
+        forse: FORSE_VERSION,
+        schema_version: SCHEMA_VERSION,
+        name: basename(dir),
+        created_at_ms: now_ms(),
+    }
+}
+
+/// Try to take the single-writer lock of a case. `None` when another process holds it.
+pub fn try_lock_case(dir: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.try_lock_path(std.path.join(dir, "lock"))?
+}
+
+/// Stream sha256 and byte length of a file (chunks of 1 MiB, never the whole file in memory).
+pub fn sha256_file(path: str) -> (str, i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    let total: u64 = st.len
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let h = std.crypto.Sha256.new()
+    let off: u64 = 0
+    while off < total {
+        let left = total - off
+        let want: u64 = if left < 1048576u64 { left } else { 1048576u64 }
+        let buf = std.sys.Fs.read_exact_at(fd, off, want)?
+        h.update(buf.view_of())
+        off += want
+    }
+    let digest = h.finish()
+    (std.enc.hex_str(digest), total.to_i64())
+}
+
+/// Recursively collect regular files under `root` (sorted, `.part` skipped).
+pub fn walk_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = Vec.new()
+    walk_into(root, mut out)?
+    out.sort()
+    out
+}
+
+priv fn walk_into(p: str, mut out: Vec<str>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(p)?
+    if st.kind is std.sys.FileKind.Dir {
+        let entries = std.sys.Fs.list(p)?
+        let i: u64 = 0
+        while i < entries.len() {
+            let e = entries[i].clone()
+            let name = e.name
+            let child = std.path.join(p, name)
+            if e.kind is std.sys.FileKind.Dir {
+                walk_into(child, mut out)?
+            } else {
+                if e.kind is std.sys.FileKind.File && !name.ends_with(".part") {
+                    out.push(child)
+                }
+            }
+            i += 1u64
+        }
+    } else {
+        if st.kind is std.sys.FileKind.File && !p.ends_with(".part") {
+            out.push(p.clone())
+        }
+    }
+}
+
+test "basename strips dirs and trailing slashes" {
+    assert basename("/tmp/foo.forse/") == "foo.forse"
+    assert basename("relative.case") == "relative.case"
+    assert basename("/a/b/c") == "c"
+}
+
+test "sha256 of known bytes and empty file" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("forse-sha")?
+        defer t.close_quiet()
+        let p = t.join("a.txt")?
+        std.sys.write_text(p, "abc")?
+        let (sha, size) = sha256_file(p)?
+        assert size == 3i64
+        assert sha == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        let q = t.join("empty.bin")?
+        std.sys.write_text(q, "")?
+        let (sha2, size2) = sha256_file(q)?
+        assert size2 == 0i64
+        assert sha2 == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+}
