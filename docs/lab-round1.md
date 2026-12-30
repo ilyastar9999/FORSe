@@ -131,3 +131,30 @@ name, parent, first/last time, count, reason mask, created flag).
   absolute ImagePath is registered): after skipping %SystemRoot%-relative Windows components it
   fires exactly on `C:\Windows\System32\coreupdater.exe` → service `coreupdater`
   (same cluster as the `coreupdate` Run key). 18 findings total on DC01.
+
+## FORSe Studio — native desktop UI (pkg/ui)
+
+`studio/` (package `forse.ui`, binary `forse-studio`) is the first native GUI over a case:
+findings list | interactive timeline graph | inspector.
+
+- window 1240x760, dark theme; top bar: case, counts, Fit / Expand / Clear.
+- left: findings (click -> focus, "All findings" -> everything).
+- centre: timeline map, X = time (window printed above the canvas), Y = lanes
+  (vector per LogonSession, or kind family: network / files / services / registry /
+  processes / identities). 4 stacked canvas tiles (a canvas holds <= 256 strokes).
+  drag = pan, wheel = zoom (min window 1 s), hover = show, click = select,
+  finding nodes carry a red halo, the selected node a white ring, hard edges solid,
+  soft edges dashed.
+- right: inspector — kind, label, key, lane, finding (if any), and hover preview.
+
+Verified on `szechuan.forse` (63 060 entities, 85 976 edges, 170 141 facts, 37 findings):
+startup ~2 s; "All findings" -> 39 nodes / 42 edges; focusing a finding -> 86 nodes / 105 edges
+(its nodes + one hop of context); click on a node selects it (inspector shows
+"Host / CITADEL-DC01.C137.local / host:citadel-dc01.c137.local / lane ...").
+
+Build notes (Linux): wgpu-native v29 headers in `/usr/local/include/webgpu/` and
+`libwgpu_native.so` in `/usr/local/lib/` (+ `ldconfig`); the ui C sources refuse includes
+outside their package root, so a BLOOD_CC `-I` wrapper does not work.
+
+Core additions needed by the UI: normalize now emits entities/edges for 4720 (User +
+`created_account`) and 1102/104 (Log + `cleared_log`) so those findings have graph anchors.
