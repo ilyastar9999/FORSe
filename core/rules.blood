@@ -419,6 +419,51 @@ priv fn first_usn_in_window(names: Vec<str>, ids: Vec<i64>, firsts: Vec<i64>, ba
     best
 }
 
+priv fn is_common_port(p: u64) -> bool {
+    p == 20u64 || p == 21u64 || p == 22u64 || p == 23u64 || p == 25u64 || p == 53u64
+        || p == 80u64 || p == 110u64 || p == 123u64 || p == 143u64 || p == 389u64
+        || p == 443u64 || p == 445u64 || p == 465u64 || p == 587u64 || p == 636u64
+        || p == 993u64 || p == 995u64 || p == 1433u64 || p == 2049u64 || p == 3306u64
+        || p == 3389u64 || p == 5985u64 || p == 5986u64 || p == 8080u64 || p == 8443u64
+        || p == 5353u64 || p == 5355u64 || p == 137u64 || p == 138u64 || p == 139u64
+        || p == 67u64 || p == 68u64 || p == 1900u64 || p == 3702u64 || p == 5357u64
+        || p == 7680u64 || p == 3478u64 || p == 5222u64 || p == 853u64
+}
+
+/// Rule: beacon-like flow — non-standard destination port, tiny total payload, few packets.
+priv fn rule_beacon_like_flow() -> u64 needs { sql.Db } fails { sql.Error } {
+    let n: u64 = 0u64
+    for f in facts_of_kind("net.flow".clone())? {
+        let proto = attr_i64(f.attrs.clone(), "proto".clone()) ?? 0i64
+        if proto != 6i64 && proto != 17i64 {
+            continue
+        }
+        let a_ip = attr_field(f.attrs.clone(), "a_ip".clone()) ?? "".clone()
+        let b_ip = attr_field(f.attrs.clone(), "b_ip".clone()) ?? "".clone()
+        let a_port = (attr_i64(f.attrs.clone(), "a_port".clone()) ?? 0i64).to_u64()
+        let b_port = (attr_i64(f.attrs.clone(), "b_port".clone()) ?? 0i64).to_u64()
+        let packets = attr_i64(f.attrs.clone(), "packets".clone()) ?? 0i64
+        let payload = attr_i64(f.attrs.clone(), "payload".clone()) ?? 0i64
+        // the server side: the port that is not ephemeral (49152..65535)
+        let srv_port: u64 = if a_port >= 49152u64 && b_port < 49152u64 {
+            b_port
+        } else if b_port >= 49152u64 && a_port < 49152u64 {
+            a_port
+        } else if a_port < b_port { a_port } else { b_port }
+        let srv_ip: str = if srv_port == b_port { b_ip.clone() } else { a_ip.clone() }
+        let cli_ip: str = if srv_port == b_port { a_ip.clone() } else { b_ip.clone() }
+        let _ = srv_ip
+        if srv_port >= 1024u64 && !is_common_port(srv_port) && payload > 0i64 && payload <= 256i64 && packets >= 4i64 {
+            let title = "Beacon-like flow: ${cli_ip} -> ${srv_ip}:${srv_port} (${packets} pkts, ${payload} payload bytes)"
+            let fj = "[${f.id}]"
+            if finding_add("medium".clone(), title, "[\"T1071\"]".clone(), "corr.beacon_like_flow".clone(), fj, f.time_ns)? {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
 /// Run every correlation rule. Idempotent: existing (rule, title) pairs are skipped.
 pub fn run_rules() -> RuleStats needs { sql.Db } fails { sql.Error } {
     let n: u64 = 0u64
@@ -434,7 +479,8 @@ pub fn run_rules() -> RuleStats needs { sql.Db } fails { sql.Error } {
     n += rule_reg_service_writable()?
     n += rule_reg_run_key_suspicious()?
     n += rule_usn_service_link()?
-    RuleStats { findings: n, rules: 12u64 }
+    n += rule_beacon_like_flow()?
+    RuleStats { findings: n, rules: 13u64 }
 }
 
 test "private ip classifier" {

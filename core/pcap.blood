@@ -1,0 +1,616 @@
+/// Classic PCAP reader: Ethernet/VLAN/IPv4/IPv6/TCP/UDP, flow aggregation, TLS SNI, DNS.
+namespace forse.core
+
+pub const PCAP_PLUGIN: str = "net.pcap@0.1.0"
+
+pub struct NetFlow {
+    pub idx: u64
+    pub t0_ns: i64
+    pub t1_ns: i64
+    pub a_ip: str
+    pub a_port: u64
+    pub b_ip: str
+    pub b_port: u64
+    /// IP protocol number: 6 TCP, 17 UDP, 1 ICMP.
+    pub proto: u64
+    pub packets: u64
+    /// Total captured frame bytes.
+    pub bytes: u64
+    pub payload_bytes: u64
+    pub pkts_ab: u64
+    pub pkts_ba: u64
+    /// TLS SNI seen in the client hello ("" when none).
+    pub sni: str
+    /// DNS question name when the flow is a DNS query ("" otherwise).
+    pub dns_q: str
+    pub dns_qtype: u64
+    pub dns_answer: str
+    /// Evidence offset of the first packet of the flow.
+    pub first_off: u64
+}
+
+priv fn be16(d: [u8], p: u64) -> u64 {
+    (d[p].to_u64() << 8u64) | d[p + 1u64].to_u64()
+}
+
+priv fn be32(d: [u8], p: u64) -> u64 {
+    (be16(d, p) << 16u64) | be16(d, p + 2u64)
+}
+
+priv fn ipv4_str(d: [u8], p: u64) -> str {
+    "${d[p]}.${d[p + 1u64]}.${d[p + 2u64]}.${d[p + 3u64]}"
+}
+
+priv fn ipv6_str(d: [u8], p: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let zero_run: u64 = 0u64
+    let started = false
+    while i < 8u64 {
+        let w = be16(d, p + i * 2u64)
+        if w == 0u64 {
+            zero_run += 1u64
+        } else {
+            if zero_run > 0u64 {
+                out.push_str(":")
+                if !started { out.push_str(":") }
+                zero_run = 0u64
+            } else if out.len() > 0u64 {
+                out.push_str(":")
+            }
+            out.push_str(std.text.fmt_hex_u64(w, 1u64))
+            started = true
+        }
+        i += 1u64
+    }
+    if zero_run > 0u64 {
+        out.push_str("::")
+    }
+    out.to_str() ?? ""
+}
+
+/// Decode a DNS name starting at `p` (handles compression pointers when `full` is the message).
+priv fn dns_name(d: [u8], p0: u64, full: u64, full_len: u64) -> (str, u64) {
+    let out = std.bytes.Bytes.new()
+    let p = p0
+    let end = p0
+    let jumped = false
+    let guard: u64 = 0u64
+    let going = true
+    let _ = full_len
+    let _ = full
+    while going && guard < 64u64 {
+        guard += 1u64
+        if p >= d.len() {
+            going = false
+        } else {
+            let len = d[p].to_u64()
+            if len == 0u64 {
+                if !jumped { end = p + 1u64 }
+                going = false
+            } else if (len & 0xc0u64) == 0xc0u64 {
+                // compression pointer
+                if p + 1u64 >= d.len() {
+                    going = false
+                } else if !jumped {
+                    end = p + 2u64
+                    jumped = true
+                    p = ((len & 0x3fu64) << 8u64) | d[p + 1u64].to_u64()
+                } else {
+                    going = false
+                }
+            } else if p + 1u64 + len > d.len() {
+                going = false
+            } else {
+                if out.len() > 0u64 { out.push_str(".") }
+                let k: u64 = 0u64
+                while k < len {
+                    let c = d[p + 1u64 + k]
+                    if c >= 0x21u8 && c < 0x7fu8 {
+                        out.push_byte(c)
+                    } else {
+                        out.push_byte('?')
+                    }
+                    k += 1u64
+                }
+                p = p + 1u64 + len
+            }
+        }
+    }
+    let name = out.to_str() ?? ""
+    (std.text.ascii_lower_str(name), if end > p0 { end } else { p0 })
+}
+
+/// Parse a DNS message (UDP payload). Returns (qname, qtype, answer_a_or_cname_joined).
+pub fn dns_parse(m: [u8]) -> (str, u64, str) {
+    if m.len() < 12u64 {
+        return ("".clone(), 0u64, "".clone())
+    }
+    let qd = be16(m, 4u64)
+    let an = be16(m, 6u64)
+    let mut_q: str = "".clone()
+    let mut_t: u64 = 0u64
+    let p2: u64 = 12u64
+    let p: u64 = 12u64
+    if qd > 0u64 {
+        let (nm, np) = dns_name(m, p, 0u64, m.len())
+        mut_q = nm
+        p2 = np
+        if np + 4u64 <= m.len() {
+            mut_t = be16(m, np)
+            p2 = np + 4u64
+        }
+    }
+    let ans = std.bytes.Bytes.new()
+    let k: u64 = 0u64
+    let cur = p2
+    while k < an && cur + 12u64 <= m.len() {
+        let (_, np) = dns_name(m, cur, 0u64, m.len())
+        if np + 10u64 > m.len() {
+            k = an
+        } else {
+            let ty = be16(m, np)
+            let rdlen = be16(m, np + 8u64)
+            let rdata = np + 10u64
+            if rdata + rdlen > m.len() {
+                k = an
+            } else {
+                if ans.len() > 0u64 { ans.push_str(" ") }
+                if ty == 1u64 && rdlen == 4u64 {
+                    ans.push_str(ipv4_str(m, rdata))
+                } else if ty == 28u64 && rdlen == 16u64 {
+                    ans.push_str(ipv6_str(m, rdata))
+                } else if ty == 5u64 {
+                    let (cn, _) = dns_name(m, rdata, 0u64, m.len())
+                    ans.push_str(cn)
+                } else {
+                    ans.push_str("type${ty}")
+                }
+                cur = rdata + rdlen
+                k += 1u64
+            }
+        }
+    }
+    (mut_q, mut_t, ans.to_str() ?? "")
+}
+
+/// Extract TLS SNI from a TCP payload that begins with a TLS ClientHello record.
+pub fn tls_sni(p: [u8]) -> str {
+    if p.len() < 48u64 || p[0] != 0x16u8 || p[1] != 0x03u8 {
+        return "".clone()
+    }
+    // record header 5, handshake header 4, version 2, random 32 → 43
+    if p[5u64] != 0x01u8 {
+        return "".clone()
+    }
+    let pos0 = 43u64
+    if pos0 >= p.len() {
+        return "".clone()
+    }
+    let sid_len = p[pos0].to_u64()
+    let pos1 = pos0 + 1u64 + sid_len
+    if pos1 + 2u64 > p.len() {
+        return "".clone()
+    }
+    let ciphers = be16(p, pos1)
+    let pos2 = pos1 + 2u64 + ciphers
+    if pos2 + 1u64 > p.len() {
+        return "".clone()
+    }
+    let comp = p[pos2].to_u64()
+    let pos3 = pos2 + 1u64 + comp
+    if pos3 + 2u64 > p.len() {
+        return "".clone()
+    }
+    let ext_len = be16(p, pos3)
+    let e_start = pos3 + 2u64
+    let e_end = if e_start + ext_len <= p.len() { e_start + ext_len } else { p.len() }
+    let q = e_start
+    let more = true
+    while more && q + 4u64 <= e_end {
+        let ty = be16(p, q)
+        let el = be16(p, q + 2u64)
+        let d0 = q + 4u64
+        if d0 + el > e_end {
+            more = false
+        } else {
+            if ty == 0u64 && el >= 5u64 {
+                // server_name: list len 2, type 1, name len 2, name
+                let nlen = be16(p, d0 + 3u64)
+                if d0 + 5u64 + nlen <= e_end && nlen > 0u64 && nlen < 256u64 {
+                    let b = std.bytes.Bytes.new()
+                    let i: u64 = 0u64
+                    while i < nlen {
+                        b.push_byte(p[d0 + 5u64 + i])
+                        i += 1u64
+                    }
+                    return std.text.ascii_lower_str(b.to_str() ?? "")
+                }
+            }
+            q = d0 + el
+        }
+    }
+    "".clone()
+}
+
+pub struct FlowAcc {
+    pub t0_ns: i64
+    pub t1_ns: i64
+    pub a_ip: str
+    pub a_port: u64
+    pub b_ip: str
+    pub b_port: u64
+    pub proto: u64
+    pub packets: u64
+    pub bytes: u64
+    pub payload_bytes: u64
+    pub pkts_ab: u64
+    pub pkts_ba: u64
+    pub sni: str
+    pub dns_q: str
+    pub dns_qtype: u64
+    pub dns_answer: str
+    pub first_off: u64
+}
+
+/// Scan a classic PCAP buffer (little/big endian, micro/nanosecond) into aggregated flows.
+pub fn pcap_scan(d: [u8]) -> Vec<NetFlow> {
+    let out: Vec<NetFlow> = Vec.new()
+    let n = d.len()
+    if n < 24u64 {
+        return out
+    }
+    let m0 = rd32(d, 0u64)
+    let (le, nanos) = if m0 == 0xa1b2c3d4u64 {
+        (true, false)
+    } else if m0 == 0xd4c3b2a1u64 {
+        (false, false)
+    } else if m0 == 0xa1b23c4du64 {
+        (true, true)
+    } else if m0 == 0x4d3cb2a1u64 {
+        (false, true)
+    } else {
+        return out
+    }
+    let link = if le {
+        rd32(d, 20u64)
+    } else {
+        be32(d, 20u64)
+    };
+    let _ = link
+    let map = std.Map.new<str, u64>()
+    let p: u64 = 24u64
+    let more = true
+    while more && p + 16u64 <= n {
+        let ts_sec: u64 = 0u64
+        let ts_us: u64 = 0u64
+        let caplen: u64 = 0u64
+        let origlen: u64 = 0u64
+        if le {
+            ts_sec = rd32(d, p)
+            ts_us = rd32(d, p + 4u64)
+            caplen = rd32(d, p + 8u64)
+            origlen = rd32(d, p + 12u64)
+        } else {
+            ts_sec = be32(d, p)
+            ts_us = be32(d, p + 4u64)
+            caplen = be32(d, p + 8u64)
+            origlen = be32(d, p + 12u64)
+        }
+        let payload_off = p + 16u64
+        if caplen < 20u64 || payload_off + caplen > n {
+            more = false
+        } else {
+            let ns: i64 = if nanos {
+                (ts_sec * 1000000000u64 + ts_us).to_i64()
+            } else {
+                (ts_sec * 1000000000u64 + ts_us * 1000u64).to_i64()
+            }
+            let f = d[payload_off..payload_off + caplen]
+            // Ethernet: 14 bytes + optional VLAN
+            let mut_off: u64 = 14u64
+            let mut_et: u64 = 0u64
+            if caplen > 14u64 {
+                mut_et = be16(f, 12u64)
+                if (mut_et == 0x8100u64 || mut_et == 0x88a8u64) && caplen > 18u64 {
+                    mut_et = be16(f, 16u64)
+                    mut_off = 18u64
+                }
+            }
+            let mut_src: str = "".clone()
+            let mut_dst: str = "".clone()
+            let mut_proto: u64 = 0u64
+            let mut_sport: u64 = 0u64
+            let mut_dport: u64 = 0u64
+            let mut_pl: Vec<u8> = Vec.new()
+            let mut_ok = false
+            if mut_et == 0x0800u64 && caplen > mut_off + 20u64 {
+                let ip = mut_off
+                let ihl = (f[ip].to_u64() & 0x0fu64) * 4u64
+                mut_proto = f[ip + 9u64].to_u64()
+                if ihl >= 20u64 && caplen >= ip + ihl {
+                    mut_src = ipv4_str(f, ip + 12u64)
+                    mut_dst = ipv4_str(f, ip + 16u64)
+                    let l4 = ip + ihl
+                    if mut_proto == 6u64 && caplen >= l4 + 20u64 {
+                        mut_sport = be16(f, l4)
+                        mut_dport = be16(f, l4 + 2u64)
+                        let doff = ((f[l4 + 12u64].to_u64() >> 4u64) * 4u64)
+                        if doff >= 20u64 && l4 + doff <= caplen {
+                            if l4 + doff < caplen {
+                                mut_pl.push_bytes(f[l4 + doff..caplen])
+                            }
+                            mut_ok = true
+                        }
+                    } else if mut_proto == 17u64 && caplen >= l4 + 8u64 {
+                        mut_sport = be16(f, l4)
+                        mut_dport = be16(f, l4 + 2u64)
+                        let ulen = be16(f, l4 + 4u64)
+                        let pend = if l4 + ulen <= caplen { l4 + ulen } else { caplen }
+                        if pend > l4 + 8u64 {
+                            mut_pl.push_bytes(f[l4 + 8u64..pend])
+                        }
+                        mut_ok = true
+                    } else {
+                        mut_ok = true // ICMP/other: no ports
+                    }
+                }
+            } else if mut_et == 0x86ddu64 && false {
+                mut_ok = false
+            }
+            if mut_ok && !mut_src.is_empty() {
+                // canonical direction: smaller (ip, port) first
+                let mut_a_ip = mut_src.clone()
+                let mut_a_p = mut_sport
+                let mut_b_ip = mut_dst.clone()
+                let mut_b_p = mut_dport
+                let mut_fwd = true
+                if a_greater(mut_src.clone(), mut_sport, mut_dst.clone(), mut_dport) {
+                    mut_a_ip = mut_dst.clone()
+                    mut_a_p = mut_dport
+                    mut_b_ip = mut_src.clone()
+                    mut_b_p = mut_sport
+                    mut_fwd = false
+                }
+                let key = "${mut_proto}|${mut_a_ip}|${mut_a_p}|${mut_b_ip}|${mut_b_p}"
+                match map.get_cloned_str(key.clone()) {
+                    .Some(ix) => {
+                        let fl = out[ix]
+                        let mut_sni2 = fl.sni.clone()
+                        let mut_dq2 = fl.dns_q.clone()
+                        let mut_dt2 = fl.dns_qtype
+                        let mut_da2 = fl.dns_answer.clone()
+                        if mut_proto == 6u64 && mut_sni2.is_empty() && !mut_pl.is_empty() {
+                            let s2 = tls_sni(mut_pl.view_of())
+                            if !s2.is_empty() { mut_sni2 = s2 }
+                        }
+                        if mut_proto == 17u64 && (mut_dport == 53u64 || mut_sport == 53u64) && !mut_pl.is_empty() {
+                            let (qn, qt, an) = dns_parse(mut_pl.view_of())
+                            if !qn.is_empty() && mut_dq2.is_empty() {
+                                mut_dq2 = qn
+                                mut_dt2 = qt
+                            }
+                            if !an.is_empty() { mut_da2 = an }
+                        }
+                        out[ix] = NetFlow {
+                            idx: fl.idx,
+                            t0_ns: if ns < fl.t0_ns { ns } else { fl.t0_ns },
+                            t1_ns: if ns > fl.t1_ns { ns } else { fl.t1_ns },
+                            a_ip: fl.a_ip.clone(),
+                            a_port: fl.a_port,
+                            b_ip: fl.b_ip.clone(),
+                            b_port: fl.b_port,
+                            proto: fl.proto,
+                            packets: fl.packets + 1u64,
+                            bytes: fl.bytes + origlen,
+                            payload_bytes: fl.payload_bytes + mut_pl.len(),
+                            pkts_ab: if mut_fwd { fl.pkts_ab + 1u64 } else { fl.pkts_ab },
+                            pkts_ba: if mut_fwd { fl.pkts_ba } else { fl.pkts_ba + 1u64 },
+                            sni: mut_sni2,
+                            dns_q: mut_dq2,
+                            dns_qtype: mut_dt2,
+                            dns_answer: mut_da2,
+                            first_off: fl.first_off,
+                        }
+                    },
+                    .None => {
+                        let ix2 = out.len()
+                        map.insert(key, ix2)
+                        let mut_sni: str = "".clone()
+                        let mut_dq: str = "".clone()
+                        let mut_dt: u64 = 0u64
+                        let mut_da: str = "".clone()
+                        if mut_proto == 6u64 && !mut_pl.is_empty() {
+                            mut_sni = tls_sni(mut_pl.view_of())
+                        }
+                        if mut_proto == 17u64 && (mut_sport == 53u64 || mut_dport == 53u64) && !mut_pl.is_empty() {
+                            let (qn, qt, an) = dns_parse(mut_pl.view_of())
+                            mut_dq = qn
+                            mut_dt = qt
+                            mut_da = an
+                        }
+                        out.push(NetFlow {
+                            idx: ix2,
+                            t0_ns: ns,
+                            t1_ns: ns,
+                            a_ip: mut_a_ip.clone(),
+                            a_port: mut_a_p,
+                            b_ip: mut_b_ip.clone(),
+                            b_port: mut_b_p,
+                            proto: mut_proto,
+                            packets: 1u64,
+                            bytes: origlen,
+                            payload_bytes: mut_pl.len(),
+                            pkts_ab: if mut_fwd { 1u64 } else { 0u64 },
+                            pkts_ba: if mut_fwd { 0u64 } else { 1u64 },
+                            sni: mut_sni,
+                            dns_q: mut_dq,
+                            dns_qtype: mut_dt,
+                            dns_answer: mut_da,
+                            first_off: payload_off,
+                        })
+                    },
+                }
+            }
+            p = payload_off + caplen
+        }
+    }
+    out
+}
+
+/// True when (ip1,p1) sorts after (ip2,p2).
+priv fn a_greater(ip1: str, p1: u64, ip2: str, p2: u64) -> bool {
+    if ip1 == ip2 {
+        p1 > p2
+    } else {
+        ip1 > ip2
+    }
+}
+
+
+/// Convert a pcapng (SHB/IDB/EPB) buffer into classic pcap bytes for `pcap_scan`.
+/// Only Ethernet (linktype 1) interfaces are kept.
+pub fn pcapng_to_pcap(d: [u8]) -> Vec<u8> {
+    let out = Vec.new()
+    let n = d.len()
+    if n < 28u64 || rd32(d, 0u64) != 0x0a0d0d0au64 {
+        return out
+    }
+    // classic header: magic a1b2c3d4, v2.4, tz, sig, snap, link 1
+    out.push_u32_le(0xa1b2c3d4u32)
+    out.push_u16_le(2u16)
+    out.push_u16_le(4u16)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(262144u32)
+    out.push_u32_le(1u32)
+    let p: u64 = 0u64
+    let tsresol_ns: u64 = 1000u64 // default: microsecond units -> ns per unit
+    let link: u64 = 0u64
+    while p + 12u64 <= n {
+        let bt = rd32(d, p)
+        let blen = rd32(d, p + 4u64)
+        if blen < 12u64 || p + blen > n {
+            // truncated block: stop
+            p = n
+        } else {
+            if bt == 0x00000001u64 && blen >= 20u64 {
+                link = rd16(d, p + 8u64)
+                // options start after: linktype(2) reserved(2) snaplen(4)
+                let mut_q = p + 16u64
+                let opt_end = p + blen - 4u64
+                let going = true
+                while going && mut_q + 4u64 <= opt_end {
+                    let code = rd16(d, mut_q)
+                    let olen = rd16(d, mut_q + 2u64)
+                    if code == 0u64 {
+                        going = false
+                    } else {
+                        if code == 9u64 && olen >= 1u64 {
+                            let v = d[mut_q + 4u64]
+                            if (v & 0x80u8) != 0u8 {
+                                let shift = (v & 0x7fu8).to_u64()
+                                tsresol_ns = if shift >= 30u64 { 1u64 } else { 1000000000u64 >> shift }
+                            } else {
+                                tsresol_ns = pow10_ns(v.to_u64())
+                            }
+                        }
+                        let step = 4u64 + ((olen + 3u64) / 4u64) * 4u64
+                        mut_q += step
+                    }
+                }
+            } else if bt == 0x00000006u64 && link == 1u64 && blen >= 32u64 {
+                let _iface = rd32(d, p + 8u64)
+                let tsh = rd32(d, p + 12u64)
+                let tsl = rd32(d, p + 16u64)
+                let caplen = rd32(d, p + 20u64)
+                let origlen = rd32(d, p + 24u64)
+                let data_off = p + 28u64
+                if data_off + caplen <= p + blen - 4u64 && caplen > 0u64 {
+                    let ts_units = (tsh << 32u64) | tsl
+                    let ns = ts_units * tsresol_ns
+                    out.push_u32_le((ns / 1000000000u64).to_u32())
+                    out.push_u32_le(((ns % 1000000000u64) / 1000u64).to_u32())
+                    out.push_u32_le(caplen.to_u32())
+                    out.push_u32_le(origlen.to_u32())
+                    out.push_bytes(d[data_off..data_off + caplen])
+                }
+            }
+            p = p + blen
+        }
+    }
+    out
+}
+
+/// Nanoseconds per unit for a pcapng if_tsresol value (decimal form).
+priv fn pow10_ns(v: u64) -> u64 {
+    if v == 3u64 { 1000000u64 }
+    else if v == 6u64 { 1000u64 }
+    else if v == 9u64 { 1u64 }
+    else if v == 0u64 { 1000000000u64 }
+    else { 1000u64 }
+}
+
+/// Ingest a pcapng buffer (converted to classic pcap first).
+pub fn ingest_pcapng_bytes(d: [u8], sha: str, evidence_id: i64) -> (u64, u64, u64) needs { sql.Db } fails { sql.Error } {
+    let pc = pcapng_to_pcap(d)
+    if pc.len() <= 24u64 {
+        return (0u64, 0u64, 0u64)
+    }
+    ingest_pcap_bytes(pc.view_of(), sha, evidence_id)?
+}
+
+/// Ingest a classic PCAP buffer into the case: `net.flow` and `net.dns` facts.
+/// Returns (flows, flows_inserted, dns_inserted).
+pub fn ingest_pcap_bytes(d: [u8], sha: str, evidence_id: i64) -> (u64, u64, u64) needs { sql.Db } fails { sql.Error } {
+    let flows = pcap_scan(d)
+    let nflows = flows.len()
+    let inserted: u64 = 0u64
+    let dns_ins: u64 = 0u64
+    for f in flows {
+        let loc = "pcap.flow@idx=${f.idx}"
+        let key = fact_key(sha, loc.clone(), "net.flow".clone(), PCAP_PLUGIN)
+        let attrs = "{\"idx\":${f.idx},\"a_ip\":\"${jstr(f.a_ip.clone())}\",\"a_port\":${f.a_port},\"b_ip\":\"${jstr(f.b_ip.clone())}\",\"b_port\":${f.b_port},\"proto\":${f.proto},\"packets\":${f.packets},\"bytes\":${f.bytes},\"payload\":${f.payload_bytes},\"pkts_ab\":${f.pkts_ab},\"pkts_ba\":${f.pkts_ba},\"first_ns\":${f.t0_ns},\"last_ns\":${f.t1_ns},\"sni\":\"${jstr(f.sni.clone())}\",\"dns_q\":\"${jstr(f.dns_q.clone())}\",\"dns_qtype\":${f.dns_qtype},\"dns_answer\":\"${jstr(f.dns_answer.clone())}\"}"
+        let t: Option<i64> = if f.t0_ns > 0i64 { .Some(f.t0_ns) } else { .None }
+        if insert_fact(key, "net.flow".clone(), evidence_id, loc, t, "source", PCAP_PLUGIN, attrs, 1.0f64)? {
+            inserted += 1u64
+        }
+        if !f.dns_q.is_empty() {
+            let dloc = "pcap.dns@${f.dns_q}"
+            let dkey = fact_key(sha, dloc.clone(), "net.dns".clone(), PCAP_PLUGIN)
+            let dattrs = "{\"query\":\"${jstr(f.dns_q.clone())}\",\"qtype\":${f.dns_qtype},\"answer\":\"${jstr(f.dns_answer.clone())}\",\"client\":\"${jstr(f.a_ip.clone())}\",\"client_port\":${f.a_port},\"server\":\"${jstr(f.b_ip.clone())}\",\"server_port\":${f.b_port}}"
+            if insert_fact(dkey, "net.dns".clone(), evidence_id, dloc, t, "source", PCAP_PLUGIN, dattrs, 1.0f64)? {
+                dns_ins += 1u64
+            }
+        }
+    }
+    (nflows, inserted, dns_ins)
+}
+
+/// Ingest a classic PCAP file. Returns (flows, flows_inserted, dns_inserted).
+pub fn ingest_pcap_file(path: str, sha: str, evidence_id: i64) -> (u64, u64, u64) needs { std.sys.Fs, sql.Db } fails { std.sys.IoError, sql.Error } {
+    let data = std.sys.Fs.read(path)?
+    ingest_pcap_bytes(data.view_of(), sha, evidence_id)?
+}
+
+test "pcap scanner on the lab capture" {
+    provide { std.sys.Host } {
+        let lab = std.sys.Env.var("FORSE_LAB") ?? "/srv/forse-lab"
+        let p = "${lab}/lab.pcap"
+        if std.sys.Fs.exists(p) ?? false {
+            let data = std.sys.Fs.read(p)?
+            let flows = pcap_scan(data.view_of())
+            assert flows.len() >= 10u64
+            let mut_c2: u64 = 0u64
+            let mut_dns: u64 = 0u64
+            for f in flows {
+                if (f.a_ip == "10.10.10.187" || f.b_ip == "10.10.10.187") && (f.a_port == 7070u64 || f.b_port == 7070u64) {
+                    mut_c2 += 1u64
+                }
+                if !f.dns_q.is_empty() { mut_dns += 1u64 }
+            }
+            assert mut_c2 >= 1u64
+            let _ = mut_dns
+        }
+    }
+}

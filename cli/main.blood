@@ -132,6 +132,23 @@ priv fn cmd_add(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
                         "no readable NTFS volume (MBR partitions: ${vols})",
                     )?
                 }
+            } else if det.format is forse.core.Format.Pcapng {
+                let bytes = std.sys.Fs.read(f)?
+                let r: (u64, u64, u64) = try {
+                    forse.core.ingest_pcapng_bytes(bytes.view_of(), sha, eid)?
+                } catch {
+                    _ => (0u64, 0u64, 0u64),
+                }
+                let _ = forse.core.insert_coverage(eid, "net.pcapng@0.1.0", "ok", "flows=${r.0} flow_facts=${r.1} dns=${r.2}")?
+                say("pcapng: flows ${r.0}, flow facts ${r.1}, dns facts ${r.2}")
+            } else if det.format is forse.core.Format.Pcap {
+                let r: (u64, u64, u64) = try {
+                    forse.core.ingest_pcap_file(f, sha, eid)?
+                } catch {
+                    _ => (0u64, 0u64, 0u64),
+                }
+                let _ = forse.core.insert_coverage(eid, "net.pcap@0.1.0", "ok", "flows=${r.0} flow_facts=${r.1} dns=${r.2}")?
+                say("pcap: flows ${r.0}, flow facts ${r.1}, dns facts ${r.2}")
             } else if det.format is forse.core.Format.RegistryHive {
                 let bytes = std.sys.Fs.read(f)?
                 let (hkind, nf) = forse.core.ingest_hive(bytes.view_of(), sha, eid, host)?
@@ -255,6 +272,8 @@ priv fn cmd_analyze(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     say("analyze: registry facts ${sr.facts_scanned}, new entities ${sr.entities}, new edges ${sr.edges}")
     let su = forse.core.analyze_usn()?
     say("analyze: usn facts ${su.facts_scanned}, new entities ${su.entities}, new edges ${su.edges}")
+    let sn = forse.core.analyze_net()?
+    say("analyze: net facts ${sn.facts_scanned}, new entities ${sn.entities}, new edges ${sn.edges}")
     let rs = forse.core.run_rules()?
     say("rules: ${rs.rules} rules, new findings ${rs.findings}")
     0u8

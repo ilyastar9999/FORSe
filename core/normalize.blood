@@ -63,6 +63,10 @@ pub fn key_path(host: str, p: str) -> str {
     "path:${std.text.ascii_lower_str(host)}:${norm}"
 }
 
+pub fn key_domain(name: str) -> str {
+    "domain:${std.text.ascii_lower_str(name.trim().clone())}"
+}
+
 pub fn key_ip(addr: str) -> str {
     "ip:${addr}"
 }
@@ -538,6 +542,107 @@ pub fn analyze_usn() -> NormStats needs { sql.Db } fails { sql.Error } {
         }
     }
     NormStats { entities: n_ent, edges: n_edge, facts_scanned: n_facts }
+}
+
+
+@derive(sql.Row)
+priv struct NetFact {
+    id: i64
+    attrs: str
+    time_ns: i64
+}
+
+/// Normalize network facts: flows -> Flow + Endpoint entities, DNS -> Domain + resolved edges.
+pub fn analyze_net() -> NormStats needs { sql.Db } fails { sql.Error } {
+    let n_ent: u64 = 0u64
+    let n_edge: u64 = 0u64
+    let n_facts: u64 = 0u64
+    let flows = sql"SELECT id, attrs, COALESCE(time_ns, 0) AS time_ns FROM facts WHERE kind = 'net.flow' ORDER BY id".query_as<NetFact>()?
+    for f in flows {
+        n_facts += 1u64
+        let a_ip = attr_field(f.attrs.clone(), "a_ip".clone()) ?? "".clone()
+        let b_ip = attr_field(f.attrs.clone(), "b_ip".clone()) ?? "".clone()
+        if a_ip.is_empty() || b_ip.is_empty() {
+            // skip
+        } else {
+            let a_port = (attr_i64(f.attrs.clone(), "a_port".clone()) ?? 0i64).to_u64()
+            let b_port = (attr_i64(f.attrs.clone(), "b_port".clone()) ?? 0i64).to_u64()
+            let proto = (attr_i64(f.attrs.clone(), "proto".clone()) ?? 0i64).to_u64()
+            let pkts = attr_i64(f.attrs.clone(), "packets".clone()) ?? 0i64
+            let (ea_id, ea_new) = entity_upsert("Endpoint", key_ip_port(a_ip.clone(), "${a_port}"), .None, "${a_ip}:${a_port}")?
+            if ea_new { n_ent += 1u64 }
+            let (eb_id, eb_new) = entity_upsert("Endpoint", key_ip_port(b_ip.clone(), "${b_port}"), .None, "${b_ip}:${b_port}")?
+            if eb_new { n_ent += 1u64 }
+            let fkey = "flow:${proto}:${a_ip}:${a_port}:${b_ip}:${b_port}"
+            let (fid2, fnew) = entity_upsert("Flow", fkey, .None, "${a_ip}:${a_port} -> ${b_ip}:${b_port} (${pkts} pkts)")?
+            if fnew { n_ent += 1u64 }
+            if edge_insert(fid2, ea_id, "flow_a", f.id, "norm.net.flow", 1.0f64, true, f.time_ns)? { n_edge += 1u64 }
+            if edge_insert(fid2, eb_id, "flow_b", f.id, "norm.net.flow", 1.0f64, true, f.time_ns)? { n_edge += 1u64 }
+            match attr_field(f.attrs.clone(), "sni".clone()) {
+                .Some(sni) => {
+                    if !sni.is_empty() {
+                        let (dom_id, dnew) = entity_upsert("Domain", key_domain(sni.clone()), .None, sni.clone())?
+                        if dnew { n_ent += 1u64 }
+                        if edge_insert(fid2, dom_id, "sni", f.id, "norm.net.flow", 1.0f64, true, f.time_ns)? { n_edge += 1u64 }
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    let dns = sql"SELECT id, attrs, COALESCE(time_ns, 0) AS time_ns FROM facts WHERE kind = 'net.dns' ORDER BY id".query_as<NetFact>()?
+    for f in dns {
+        n_facts += 1u64
+        let q = attr_field(f.attrs.clone(), "query".clone()) ?? "".clone()
+        if q.is_empty() {
+            // skip
+        } else {
+            let (dom_id, dnew) = entity_upsert("Domain", key_domain(q.clone()), .None, q.clone())?
+            if dnew { n_ent += 1u64 }
+            let client = attr_field(f.attrs.clone(), "client".clone()) ?? "".clone()
+            let cport = (attr_i64(f.attrs.clone(), "client_port".clone()) ?? 0i64).to_u64()
+            if !client.is_empty() {
+                let (cid, cnew) = entity_upsert("Endpoint", key_ip(client.clone()), .None, client.clone())?
+                if cnew { n_ent += 1u64 }
+                if edge_insert(cid, dom_id, "queried", f.id, "norm.net.dns", 1.0f64, true, f.time_ns)? { n_edge += 1u64 }
+                let _ = cport
+            }
+            let ans = attr_field(f.attrs.clone(), "answer".clone()) ?? "".clone()
+            for tok in std.text.split(ans.clone(), " ") {
+                if is_ipv4(tok.clone()) {
+                    let (ip_id, ipnew) = entity_upsert("Endpoint", key_ip(tok.clone()), .None, tok.clone())?
+                    if ipnew { n_ent += 1u64 }
+                    if edge_insert(dom_id, ip_id, "resolves_to", f.id, "norm.net.dns", 0.7f64, false, f.time_ns)? { n_edge += 1u64 }
+                }
+            }
+        }
+    }
+    NormStats { entities: n_ent, edges: n_edge, facts_scanned: n_facts }
+}
+
+priv fn is_ipv4(s: str) -> bool {
+    if s.is_empty() || s.len() > 15u64 {
+        return false
+    }
+    let b = std.bytes.of_str(s.clone())
+    let dots: u64 = 0u64
+    let digits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '.' {
+            if digits == 0u64 { return false }
+            dots += 1u64
+            digits = 0u64
+        } else if c >= '0' && c <= '9' {
+            digits += 1u64
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    let _ = b
+    dots == 3u64 && digits > 0u64
 }
 
 test "norm keys are canonical" {
