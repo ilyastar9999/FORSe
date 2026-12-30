@@ -253,6 +253,8 @@ priv fn cmd_analyze(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     say("analyze: facts scanned ${st.facts_scanned}, new entities ${st.entities}, new edges ${st.edges}")
     let sr = forse.core.analyze_reg()?
     say("analyze: registry facts ${sr.facts_scanned}, new entities ${sr.entities}, new edges ${sr.edges}")
+    let su = forse.core.analyze_usn()?
+    say("analyze: usn facts ${su.facts_scanned}, new entities ${su.entities}, new edges ${su.edges}")
     let rs = forse.core.run_rules()?
     say("rules: ${rs.rules} rules, new findings ${rs.findings}")
     0u8

@@ -11,6 +11,25 @@ pub enum NtfsError {
 pub struct NtfsRun {
     pub lcn: u64
     pub len: u64
+    /// Sparse run (no LCN): reads as zeros.
+    pub sparse: bool
+}
+
+/// Named $DATA stream of an MFT record (e.g. `$J` of `$UsnJrnl`).
+pub struct NtfsStream {
+    pub name: str
+    pub size: u64
+    pub runs: Vec<NtfsRun>
+    pub resident: Vec<u8>
+}
+
+/// Total bytes of a run list (clusters).
+pub fn ntfs_runs_len(runs: Vec<NtfsRun>) -> u64 {
+    let t: u64 = 0u64
+    for r in runs {
+        t += r.len
+    }
+    t
 }
 
 pub struct NtfsVol {
@@ -46,6 +65,8 @@ pub struct NtfsRec {
     pub runs: Vec<NtfsRun>
     pub resident: Vec<u8>
     pub has_data: bool
+    /// Named $DATA streams (alternate data streams), e.g. `$UsnJrnl:$J`.
+    pub streams: Vec<NtfsStream>
 }
 
 /// Parse an NTFS boot sector (512 bytes) at `part_off`. `.None` when the partition is not NTFS.
@@ -132,6 +153,16 @@ priv fn parse_runs(buf: [u8], start: u64) -> Vec<NtfsRun> {
             let p = i + 1u64
             if ln == 0u64 || ln > 8u64 || lo > 8u64 || p + ln + lo > buf.len() {
                 more = false
+            } else if lo == 0u64 {
+                // sparse run: length only, no LCN delta
+                let len: u64 = 0
+                let j: u64 = 0
+                while j < ln {
+                    len |= buf[p + j].to_u64() << (8u64 * j)
+                    j += 1u64
+                }
+                runs.push(NtfsRun { lcn: 0u64, len, sparse: true })
+                i = p + ln
             } else {
                 let len: u64 = 0
                 let j: u64 = 0
@@ -155,7 +186,7 @@ priv fn parse_runs(buf: [u8], start: u64) -> Vec<NtfsRun> {
                     delta -= 1i64 << bits.to_i64()
                 }
                 lcn += delta
-                runs.push(NtfsRun { lcn: lcn.to_u64(), len })
+                runs.push(NtfsRun { lcn: lcn.to_u64(), len, sparse: false })
                 i = p + ln + lo
             }
         }
@@ -209,6 +240,7 @@ pub fn ntfs_parse_record(rec: [u8], rec_no: u64) -> Option<NtfsRec> {
     let fn_accessed: i64 = 0i64
     let runs: Vec<NtfsRun> = Vec.new()
     let resident: Vec<u8> = Vec.new()
+    let streams: Vec<NtfsStream> = Vec.new()
     let has_data = false
     let ao = attr_off
     let more = true
@@ -259,29 +291,59 @@ pub fn ntfs_parse_record(rec: [u8], rec_no: u64) -> Option<NtfsRec> {
                             }
                         }
                     }
-                } else if at == 0x80u64 && namelen == 0u64 {
+                } else if at == 0x80u64 {
                     if nonres != 0u8 {
                         let real = rd64(bd, ao + 48u64)
                         let runoff = ao + rd16(bd, ao + 32u64)
                         if runoff < ao + alen && runoff < n {
                             let rr = parse_runs(bd, runoff)
-                            for run in rr {
-                                runs.push(run)
+                            if namelen == 0u64 {
+                                for run in rr {
+                                    runs.push(run)
+                                }
+                                size = real
+                                has_data = true
+                            } else {
+                                let noff = rd16(bd, ao + 10u64)
+                                let sb = std.bytes.Bytes.new()
+                                if ao + noff + namelen * 2u64 <= n {
+                                    push_utf16(mut sb, bd, ao + noff, namelen)
+                                }
+                                let sname = clean_str(sb.to_str() ?? "")
+                                let sr: Vec<NtfsRun> = Vec.new()
+                                for run in rr {
+                                    sr.push(run)
+                                }
+                                streams.push(NtfsStream { name: sname, size: real, runs: sr, resident: Vec.new() })
                             }
-                            size = real
-                            has_data = true
                         }
                     } else {
                         let vlen = rd32(bd, ao + 16u64)
                         let voff = ao + rd16(bd, ao + 20u64)
                         if voff + vlen <= n {
-                            let i: u64 = 0
-                            while i < vlen {
-                                resident.push(bd[voff + i])
-                                i += 1u64
+                            if namelen == 0u64 {
+                                let i: u64 = 0
+                                while i < vlen {
+                                    resident.push(bd[voff + i])
+                                    i += 1u64
+                                }
+                                size = vlen
+                                has_data = true
+                            } else {
+                                let noff = rd16(bd, ao + 10u64)
+                                let sb = std.bytes.Bytes.new()
+                                if ao + noff + namelen * 2u64 <= n {
+                                    push_utf16(mut sb, bd, ao + noff, namelen)
+                                }
+                                let sname = clean_str(sb.to_str() ?? "")
+                                let rd: Vec<u8> = Vec.new()
+                                let k: u64 = 0
+                                while k < vlen {
+                                    rd.push(bd[voff + k])
+                                    k += 1u64
+                                }
+                                streams.push(NtfsStream { name: sname, size: vlen, runs: Vec.new(), resident: rd })
                             }
-                            size = vlen
-                            has_data = true
                         }
                     }
                 }
@@ -308,6 +370,7 @@ pub fn ntfs_parse_record(rec: [u8], rec_no: u64) -> Option<NtfsRec> {
         runs,
         resident,
         has_data,
+        streams,
     })
 }
 
@@ -355,13 +418,58 @@ pub fn ntfs_read_file(img: EwfImage, vol: NtfsVol, rec: NtfsRec) -> Vec<u8> need
     if rec.runs.is_empty() {
         return rec.resident.clone()
     }
-    let left = rec.size
-    for run in rec.runs {
-        let b = ewf_read(img, vol.part_off + run.lcn * vol.cluster, run.len * vol.cluster)?
-        let take: u64 = if out.len() + b.len() <= left { b.len() } else if out.len() < left { left - out.len() } else { 0u64 }
-        if take > 0u64 {
-            out.push_bytes(b.view_of()[0u64..take])
+    read_runs_into(img, vol, rec.runs, rec.size, mut out)?
+    out
+}
+
+/// Read up to `max_bytes` of a run list (sparse runs read as zeros).
+pub fn read_runs_into(img: EwfImage, vol: NtfsVol, runs: Vec<NtfsRun>, max_bytes: u64, mut out: Vec<u8>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let left = max_bytes
+    for run in runs {
+        if out.len() >= left {
+            break
         }
+        let total = run.len * vol.cluster
+        if run.sparse {
+            let take: u64 = if out.len() + total <= left { total } else { left - out.len() }
+            let z: u64 = 0u64
+            while z < take {
+                out.push_byte(0u8)
+                z += 1u64
+            }
+        } else {
+            let b = ewf_read(img, vol.part_off + run.lcn * vol.cluster, total)?
+            let take: u64 = if out.len() + b.len() <= left { b.len() } else if out.len() < left { left - out.len() } else { 0u64 }
+            if take > 0u64 {
+                out.push_bytes(b.view_of()[0u64..take])
+            }
+        }
+    }
+}
+
+/// Read a named $DATA stream (ADS) of an MFT record.
+pub fn ntfs_read_stream(img: EwfImage, vol: NtfsVol, rec: NtfsRec, stream_name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = Vec.new()
+    let want = std.text.ascii_lower_str(stream_name)
+    let picked: Option<NtfsStream> = .None
+    for st in rec.streams {
+        if std.text.ascii_lower_str(st.name.clone()) == want {
+            picked = .Some(st.clone())
+        }
+    }
+    match picked {
+        .Some(st) => {
+            if st.runs.is_empty() {
+                let i: u64 = 0u64
+                while i < st.resident.len() {
+                    out.push(st.resident[i])
+                    i += 1u64
+                }
+            } else {
+                read_runs_into(img, vol, st.runs, st.size, mut out)?
+            }
+        },
+        .None => {},
     }
     out
 }

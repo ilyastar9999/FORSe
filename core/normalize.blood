@@ -153,6 +153,16 @@ pub fn pairs_of(attrs_json: str) -> Vec<Pair> {
     out
 }
 
+pub fn attr_i64(attrs_json: str, key: str) -> Option<i64> {
+    let bytes = std.bytes.of_str(attrs_json)
+    let c = std.json.Cursor.new(bytes.view_of())
+    try {
+        c.opt_i64(key)?
+    } catch {
+        _ => .None,
+    }
+}
+
 pub fn attr_field(attrs_json: str, key: str) -> Option<str> {
     let bytes = std.bytes.of_str(attrs_json)
     let c = std.json.Cursor.new(bytes.view_of())
@@ -492,6 +502,39 @@ pub fn analyze_reg() -> NormStats needs { sql.Db } fails { sql.Error } {
         if !nm.is_empty() {
             let (_id, unew) = entity_upsert("User", key_acct(hostname.clone(), nm.clone()), .None, nm.clone())?
             if unew { n_ent += 1u64 }
+        }
+    }
+    NormStats { entities: n_ent, edges: n_edge, facts_scanned: n_facts }
+}
+
+
+@derive(sql.Row)
+priv struct UsnFact {
+    id: i64
+    attrs: str
+    time_ns: i64
+}
+
+/// Normalize USN journal facts: one File entity per file reference + edge to the host.
+pub fn analyze_usn() -> NormStats needs { sql.Db } fails { sql.Error } {
+    let n_ent: u64 = 0u64
+    let n_edge: u64 = 0u64
+    let n_facts: u64 = 0u64
+    let facts = sql"SELECT id, attrs, COALESCE(time_ns, 0) AS time_ns FROM facts WHERE kind = 'win.usn.file' ORDER BY id".query_as<UsnFact>()?
+    for f in facts {
+        n_facts += 1u64
+        let hostname = attr_field(f.attrs.clone(), "host".clone()) ?? "unknown".clone()
+        let frn = attr_field(f.attrs.clone(), "frn".clone()) ?? "".clone()
+        let name = attr_field(f.attrs.clone(), "name".clone()) ?? "".clone()
+        if frn.is_empty() {
+            // skip
+        } else {
+            let (host_id, hnew) = entity_upsert("Host", key_host(hostname.clone()), .None, hostname.clone())?
+            if hnew { n_ent += 1u64 }
+            let key = "file:${std.text.ascii_lower_str(hostname.clone())}:mft:${frn}"
+            let (fid2, fnew) = entity_upsert("File", key, .Some(host_id), name.clone())?
+            if fnew { n_ent += 1u64 }
+            if edge_insert(fid2, host_id, "fs_seen", f.id, "norm.usn.file", 1.0f64, true, f.time_ns)? { n_edge += 1u64 }
         }
     }
     NormStats { entities: n_ent, edges: n_edge, facts_scanned: n_facts }

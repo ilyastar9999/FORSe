@@ -1,0 +1,224 @@
+/// NTFS USN change journal ($Extend\$UsnJrnl:$J): record parsing and per-file aggregation.
+namespace forse.core
+
+pub const USN_PLUGIN: str = "win.usn@0.1.0"
+/// Cap on how much of the $J stream is read (bytes). 256 MiB.
+pub const USN_MAX_BYTES: u64 = 268435456u64
+
+/// Reason bits (MS-FSCC USN_REASON_*).
+pub const USN_FILE_CREATE: u64 = 0x00000100u64
+pub const USN_FILE_DELETE: u64 = 0x00000200u64
+pub const USN_RENAME_OLD: u64 = 0x00001000u64
+pub const USN_RENAME_NEW: u64 = 0x00002000u64
+pub const USN_DATA_EXTEND: u64 = 0x00000002u64
+pub const USN_DATA_TRUNCATION: u64 = 0x00000004u64
+pub const USN_DATA_OVERWRITE: u64 = 0x00000001u64
+pub const USN_CLOSE: u64 = 0x80000000u64
+
+pub struct UsnRecord {
+    pub frn: str
+    pub parent: str
+    pub usn: u64
+    /// FILETIME (100 ns since 1601) of the change.
+    pub ts_ft: u64
+    pub reason: u64
+    pub attrs: u64
+    pub name: str
+}
+
+pub struct UsnFile {
+    pub frn: str
+    pub parent: str
+    pub name: str
+    pub first_ft: u64
+    pub last_ft: u64
+    pub count: u64
+    pub reasons: u64
+    /// true when one of the records was a FILE_CREATE
+    pub created: bool
+    /// index of the record that produced the latest name (offset in stream)
+    pub last_off: u64
+}
+
+/// Parse a run of USN records from `d`; returns all valid records in stream order.
+/// The journal contains sparse (zeroed) regions — those are skipped record by record.
+pub fn usn_scan(d: [u8]) -> Vec<UsnRecord> {
+    let out: Vec<UsnRecord> = Vec.new()
+    let n = d.len()
+    let p: u64 = 0u64
+    while p + 4u64 <= n {
+        let ln = rd32(d, p)
+        if ln < 60u64 || p + ln > n {
+            // skip sparse/zero regions: advance to the next 8-byte boundary with a plausible length
+            p += 8u64
+        } else {
+            let maj = rd16(d, p + 4u64)
+            let ok = (maj == 2u64 && p + 60u64 <= n) || (maj == 3u64 && p + 76u64 <= n)
+            if !ok {
+                p += 8u64
+            } else {
+                let frn: str = "".clone()
+                let parent: str = "".clone()
+                let usn_off: u64 = 0u64
+                let tail: u64 = 0u64
+                if maj == 2u64 {
+                    frn = "v2:${hex_u64(rd64(d, p + 8u64))}"
+                    parent = "v2:${hex_u64(rd64(d, p + 16u64))}"
+                    usn_off = p + 24u64
+                    tail = p + 32u64
+                } else {
+                    // V3 has 128-bit file references (two u64 each)
+                    let f_lo = rd64(d, p + 8u64)
+                    let f_hi = rd64(d, p + 16u64)
+                    let p_lo = rd64(d, p + 24u64)
+                    let p_hi = rd64(d, p + 32u64)
+                    frn = "v3:${hex_u64(f_hi)}:${hex_u64(f_lo)}"
+                    parent = "v3:${hex_u64(p_hi)}:${hex_u64(p_lo)}"
+                    usn_off = p + 40u64
+                    tail = p + 48u64
+                }
+                let usn = rd64(d, usn_off)
+                let ts = rd64(d, tail)
+                let reason = rd32(d, tail + 8u64)
+                let attrs = rd32(d, tail + 20u64)
+                let fnl = rd16(d, tail + 24u64)
+                let fno = rd16(d, tail + 26u64)
+                let name: str = if fnl > 0u64 && p + fno + fnl <= n && fno < ln {
+                    let b = std.bytes.Bytes.new()
+                    push_utf16(mut b, d, p + fno, fnl / 2u64)
+                    clean_str(b.to_str() ?? "")
+                } else {
+                    "".clone()
+                }
+                out.push(UsnRecord { frn, parent, usn, ts_ft: ts, reason, attrs, name })
+                p += ln
+            }
+        }
+    }
+    out
+}
+
+/// Aggregate records per file reference (first/last time, reason mask, latest name).
+pub fn usn_aggregate(recs: Vec<UsnRecord>) -> Vec<UsnFile> {
+    let out: Vec<UsnFile> = Vec.new()
+    let keys: Vec<str> = Vec.new()
+    for r in recs {
+        let idx = index_of_str(keys.clone(), r.frn.clone())
+        match idx {
+            .Some(i) => {
+                let f = out[i]
+                out[i] = UsnFile {
+                    frn: f.frn.clone(),
+                    parent: f.parent.clone(),
+                    name: if r.name.is_empty() { f.name.clone() } else { r.name.clone() },
+                    first_ft: if r.ts_ft < f.first_ft { r.ts_ft } else { f.first_ft },
+                    last_ft: if r.ts_ft > f.last_ft { r.ts_ft } else { f.last_ft },
+                    count: f.count + 1u64,
+                    reasons: f.reasons | r.reason,
+                    created: f.created || (r.reason & USN_FILE_CREATE) != 0u64,
+                    last_off: 0u64,
+                }
+            },
+            .None => {
+                keys.push(r.frn.clone())
+                out.push(UsnFile {
+                    frn: r.frn.clone(),
+                    parent: r.parent.clone(),
+                    name: r.name.clone(),
+                    first_ft: r.ts_ft,
+                    last_ft: r.ts_ft,
+                    count: 1u64,
+                    reasons: r.reason,
+                    created: (r.reason & USN_FILE_CREATE) != 0u64,
+                    last_off: 0u64,
+                })
+            },
+        }
+    }
+    out
+}
+
+priv fn index_of_str(xs: Vec<str>, want: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == want {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Parse a $J stream buffer into per-file facts (`win.usn.file`). Returns (records, files, inserted).
+pub fn ingest_usn_stream(d: [u8], sha: str, evidence_id: i64, host: Option<str>) -> (u64, u64, u64) needs { sql.Db } fails { sql.Error } {
+    let recs = usn_scan(d)
+    let nrec = recs.len()
+    let files = usn_aggregate(recs)
+    let nfiles = files.len()
+    let hostname = match host {
+        .Some(h) => h.trim().clone(),
+        .None => "unknown".clone(),
+    }
+    let inserted: u64 = 0u64
+    for f in files {
+        let loc = "usn.file@${f.frn}"
+        let key = fact_key(sha, loc.clone(), "win.usn.file".clone(), USN_PLUGIN)
+        let first_ns = filetime_to_unix_ns(f.first_ft)
+        let last_ns = filetime_to_unix_ns(f.last_ft)
+        let attrs = "{\"host\":\"${jstr(hostname.clone())}\",\"frn\":\"${jstr(f.frn.clone())}\",\"parent\":\"${jstr(f.parent.clone())}\",\"name\":\"${jstr(f.name.clone())}\",\"first_ns\":${first_ns},\"last_ns\":${last_ns},\"count\":${f.count},\"reasons\":${f.reasons},\"created\":${f.created}}"
+        let t: Option<i64> = if last_ns > 0i64 { .Some(last_ns) } else { .None }
+        if insert_fact(key, "win.usn.file".clone(), evidence_id, loc, t, "source", USN_PLUGIN, attrs, 1.0f64)? {
+            inserted += 1u64
+        }
+    }
+    (nrec, nfiles, inserted)
+}
+
+test "usn_scan parses a v2 record and aggregates per file" {
+    // one synthetic USN_RECORD_V2: FileCreate (0x100) + Close (0x80000000), name "run.bat"
+    let name = "run.bat"
+    let rec_len: u64 = 60u64 + name.len()
+    let buf = Vec.with_capacity(rec_len + 8u64)
+    let i: u64 = 0u64
+    while i < rec_len + 8u64 {
+        buf.push(0u8)
+        i += 1u64
+    }
+    let d = buf.slice_mut(0u64, buf.len())
+    // RecordLength
+    d[0] = rec_len.to_u8()
+    d[4] = 2u8
+    // FileReferenceNumber = 0x1234, Parent = 0x99
+    d[8] = 0x34u8
+    d[9] = 0x12u8
+    d[16] = 0x99u8
+    // TimeStamp at 32 (FILETIME 132537600000000000 = 2021-01-01)
+    let ft: u64 = 132537600000000000u64
+    let k: u64 = 0u64
+    while k < 8u64 {
+        d[32u64 + k] = ((ft >> (8u64 * k)) & 0xffu64).to_u8()
+        k += 1u64
+    }
+    // Reason at 40 = FILE_CREATE | CLOSE
+    d[40] = 0x00u8
+    d[41] = 0x01u8
+    d[43] = 0x80u8
+    // FileNameLength at 56 = 14, FileNameOffset at 58 = 60
+    d[56] = 14u8
+    d[58] = 60u8
+    let j: u64 = 0u64
+    while j < name.len() {
+        let c = name.byte(j)
+        d[60u64 + j * 2u64] = c
+        j += 1u64
+    }
+    let recs = usn_scan(d)
+    assert recs.len() == 1u64
+    assert recs[0u64].name == "run.bat"
+    assert recs[0u64].reason == 0x80000100u64
+    assert recs[0u64].frn == "v2:1234"
+    let files = usn_aggregate(recs)
+    assert files.len() == 1u64
+    assert files[0u64].created == true
+    assert files[0u64].count == 1u64
+}

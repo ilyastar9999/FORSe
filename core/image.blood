@@ -94,6 +94,7 @@ pub fn ingest_image(
     let vols: u64 = 0u64
     let files: u64 = 0u64
     let facts: u64 = 0u64
+    let usn_files: u64 = 0u64
     for p in parts {
         // 0x07 = NTFS/exFAT (NTFS here); skip others for now
         if p.ptype == 0x07u8 {
@@ -139,6 +140,23 @@ pub fn ingest_image(
                             }
                         }
                     }
+                    // $Extend\$UsnJrnl:$J — USN change journal (named $DATA stream)
+                    for r in recs {
+                        if r.name == "$$UsnJrnl" && r.in_use && r.streams.len() > 0u64 {
+                            let jb = ntfs_read_stream(img, vol, r, "$$J")?
+                            if jb.len() > 0u64 {
+                                let juts = jb.view_of()
+                                let cap: u64 = if juts.len() > USN_MAX_BYTES { USN_MAX_BYTES } else { juts.len() }
+                                let jsha = std.enc.hex_str(std.crypto.sha256(juts[0u64..cap]))
+                                if evidence_id_by_sha(jsha)? is .None {
+                                    let jeid = insert_evidence(jsha, cap.to_i64(), "${short}:$$Extend/$$UsnJrnl:$$J", "usn_journal", host_hint)?
+                                    let (urec, ufiles, ufacts) = ingest_usn_stream(juts[0u64..cap], jsha, jeid, host_hint)?
+                                    let _ = insert_coverage(jeid, "win.usn@0.1.0", "ok", "records=${urec} files=${ufiles} facts=${ufacts}")?
+                                    usn_files += ufacts
+                                }
+                            }
+                        }
+                    }
                     // registry hives (SYSTEM, SOFTWARE, SAM, SECURITY, DEFAULT, NTUSER.DAT)
                     for r in recs {
                         let nm = std.text.ascii_lower_str(r.name.clone())
@@ -172,7 +190,7 @@ pub fn ingest_image(
         image_evidence_id,
         "win.ntfs@0.1.0",
         "ok",
-        "ntfs_volumes=${vols} evtx_files=${files} evtx_facts=${facts}",
+        "ntfs_volumes=${vols} files_extracted=${files} facts=${facts} usn_files=${usn_files}",
     )?
-    (vols, files, facts)
+    (vols, files, facts + usn_files)
 }

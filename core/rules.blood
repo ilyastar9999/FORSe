@@ -8,6 +8,13 @@ pub struct RuleStats {
 }
 
 @derive(sql.Row)
+priv struct UsnRFact {
+    id: i64
+    attrs: str
+    time_ns: i64
+}
+
+@derive(sql.Row)
 priv struct RFact {
     id: i64
     attrs: str
@@ -337,6 +344,81 @@ priv fn rule_reg_run_key_suspicious() -> u64 needs { sql.Db } fails { sql.Error 
     n
 }
 
+priv fn base_name_lower(path: str) -> str {
+    let p = path.clone()
+    let t = std.bytes.rfind_byte(p, '\\')
+    let leaf0 = match t {
+        .Some(ix) => p[ix + 1u64..p.len()].clone(),
+        .None => p.clone(),
+    }
+    // strip quotes and arguments
+    let l = leaf0.trim().clone()
+    let ee = l
+    let cut: u64 = 0u64
+    while cut < ee.len() && ee.byte(cut) != ' ' {
+        cut += 1u64
+    }
+    std.text.ascii_lower_str(ee[0u64..cut].clone())
+}
+
+/// Rule: a file seen as newly created in the USN journal is referenced by a service image
+/// (registry or 7045) within 15 minutes — the classic "drop then persist" step.
+priv fn rule_usn_service_link() -> u64 needs { sql.Db } fails { sql.Error } {
+    let n: u64 = 0u64
+    let usns = sql"SELECT id, attrs, COALESCE(time_ns, 0) AS time_ns FROM facts WHERE kind = 'win.usn.file' ORDER BY id".query_as<UsnRFact>()?
+    let mut_names: Vec<str> = Vec.new()
+    let mut_ids: Vec<i64> = Vec.new()
+    let mut_first: Vec<i64> = Vec.new()
+    for u in usns {
+        let nm = attr_field(u.attrs.clone(), "name".clone()) ?? "".clone()
+        if !nm.is_empty() {
+            mut_names.push(std.text.ascii_lower_str(nm.clone()))
+            mut_ids.push(u.id)
+            mut_first.push(attr_i64(u.attrs.clone(), "first_ns".clone()) ?? 0i64)
+        }
+    }
+    // services from the registry
+    for f in facts_of_kind("win.reg.service".clone())? {
+        let svc = attr_field(f.attrs.clone(), "name".clone()) ?? "?".clone()
+        let ipath = attr_field(f.attrs.clone(), "image_path".clone()) ?? "".clone()
+        let base = base_name_lower(ipath.clone())
+        // Only absolute drive paths (C:\..., "C:\..."). Windows components registered with
+        // %SystemRoot%\... or relative system32\... are skipped (bulk OS install noise).
+        let is_abs = ipath.len() > 3u64 && ipath.byte(1u64) == ':'
+        if !base.is_empty() && is_abs {
+            let hit = first_usn_in_window(mut_names.clone(), mut_ids.clone(), mut_first.clone(), base, f.time_ns, 900i64)
+            match hit {
+                .Some(uid) => {
+                    let title = "USN: ${ipath} appeared then service ${svc} was registered"
+                    let fj = "[${uid},${f.id}]"
+                    if finding_add("high".clone(), title, "[\"T1543.003\"]".clone(), "corr.usn_service_link".clone(), fj, f.time_ns)? {
+                        n += 1u64
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    n
+}
+
+priv fn first_usn_in_window(names: Vec<str>, ids: Vec<i64>, firsts: Vec<i64>, base: str, t_service: i64, window_ns: i64) -> Option<i64> {
+    let best: Option<i64> = .None
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == base {
+            let dt = t_service - firsts[i]
+            if dt >= 0i64 && dt <= window_ns * 1000000000i64 {
+                if best is .None {
+                    best = .Some(ids[i])
+                }
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
 /// Run every correlation rule. Idempotent: existing (rule, title) pairs are skipped.
 pub fn run_rules() -> RuleStats needs { sql.Db } fails { sql.Error } {
     let n: u64 = 0u64
@@ -351,7 +433,8 @@ pub fn run_rules() -> RuleStats needs { sql.Db } fails { sql.Error } {
     n += rule_task_created()?
     n += rule_reg_service_writable()?
     n += rule_reg_run_key_suspicious()?
-    RuleStats { findings: n, rules: 11u64 }
+    n += rule_usn_service_link()?
+    RuleStats { findings: n, rules: 12u64 }
 }
 
 test "private ip classifier" {
