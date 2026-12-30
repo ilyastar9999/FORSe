@@ -139,6 +139,30 @@ pub fn ingest_image(
                             }
                         }
                     }
+                    // registry hives (SYSTEM, SOFTWARE, SAM, SECURITY, DEFAULT, NTUSER.DAT)
+                    for r in recs {
+                        let nm = std.text.ascii_lower_str(r.name.clone())
+                        let is_hive = (nm == "system" || nm == "software" || nm == "sam" || nm == "security" || nm == "default") && (r.size > 4096u64 && r.size < 268435456u64)
+                        let is_user_hive = nm == "ntuser.dat" && r.size > 4096u64 && r.size < 268435456u64
+                        if (is_hive || is_user_hive) && r.runs.len() > 0u64 {
+                            let disp = ntfs_path(recs.clone(), r.rec_no)
+                            let lowp = std.text.ascii_lower_str(disp.clone())
+                            let wanted = lowp.contains("/windows/system32/config/") || nm == "ntuser.dat"
+                            if wanted {
+                                let hb = ntfs_read_file(img, vol, r)?
+                                if hb.len() > 4096u64 && std.bytes.starts_with(hb.view_of(), b"regf") {
+                                    let hsha = std.enc.hex_str(std.crypto.sha256(hb.view_of()))
+                                    if evidence_id_by_sha(hsha)? is .None {
+                                        let heid = insert_evidence(hsha, hb.len().to_i64(), "${short}:${disp}", "registry_hive", host_hint)?
+                                        let (hk, hnf) = ingest_hive(hb.view_of(), hsha, heid, host_hint)?
+                                        let _ = insert_coverage(heid, "win.reg@0.1.0", "ok", "hive_kind=${hk} facts=${hnf} from ${disp}")?
+                                        files += 1u64
+                                        facts += hnf
+                                    }
+                                }
+                            }
+                        }
+                    }
                 },
                 .None => {},
             }

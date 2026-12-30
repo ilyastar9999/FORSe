@@ -425,6 +425,78 @@ pub fn analyze_evtx() -> NormStats needs { sql.Db } fails { sql.Error } {
     NormStats { entities: n_ent, edges: n_edge, facts_scanned: n_facts }
 }
 
+
+@derive(sql.Row)
+priv struct RegFact {
+    id: i64
+    attrs: str
+    time_ns: i64
+}
+
+/// Normalize registry facts (services, run keys, SAM users) into entities and edges.
+pub fn analyze_reg() -> NormStats needs { sql.Db } fails { sql.Error } {
+    let n_ent: u64 = 0u64
+    let n_edge: u64 = 0u64
+    let n_facts: u64 = 0u64
+    let facts = sql"SELECT id, attrs, COALESCE(time_ns, 0) AS time_ns FROM facts WHERE kind = 'win.reg.service' ORDER BY id".query_as<RegFact>()?
+    for f in facts {
+        n_facts += 1u64
+        let hostname = attr_field(f.attrs.clone(), "host".clone()) ?? "unknown".clone()
+        let tns = f.time_ns
+        let fid = f.id
+        let (host_id, hnew) = entity_upsert("Host", key_host(hostname.clone()), .None, hostname.clone())?
+        if hnew { n_ent += 1u64 }
+        match attr_field(f.attrs.clone(), "name".clone()) {
+            .Some(sname) => {
+                let (svc_id, snew) = entity_upsert("Service", key_svc(hostname.clone(), sname.clone()), .Some(host_id), sname.clone())?
+                if snew { n_ent += 1u64 }
+                if edge_insert(svc_id, host_id, "installed_on", fid, "norm.reg.service", 1.0f64, true, tns)? { n_edge += 1u64 }
+                match attr_field(f.attrs.clone(), "image_path".clone()) {
+                    .Some(ipath) => {
+                        let (file_id, fnew) = entity_upsert("File", key_path(hostname.clone(), ipath.clone()), .Some(host_id), leaf(ipath.clone()))?
+                        if fnew { n_ent += 1u64 }
+                        if edge_insert(svc_id, file_id, "service_image", fid, "norm.reg.service", 1.0f64, true, tns)? { n_edge += 1u64 }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    let rks = sql"SELECT id, attrs, COALESCE(time_ns, 0) AS time_ns FROM facts WHERE kind = 'win.reg.run_key' ORDER BY id".query_as<RegFact>()?
+    for f in rks {
+        n_facts += 1u64
+        let hostname = attr_field(f.attrs.clone(), "host".clone()) ?? "unknown".clone()
+        let tns = f.time_ns
+        let fid = f.id
+        let (host_id, hnew) = entity_upsert("Host", key_host(hostname.clone()), .None, hostname.clone())?
+        if hnew { n_ent += 1u64 }
+        let kp = attr_field(f.attrs.clone(), "key_path".clone()) ?? "".clone()
+        let nm = attr_field(f.attrs.clone(), "name".clone()) ?? "".clone()
+        let cmd = attr_field(f.attrs.clone(), "command".clone()) ?? "".clone()
+        let rkey = "reg:${std.text.ascii_lower_str(hostname.clone())}:${std.text.ascii_lower_str(kp.clone())}"
+        let (rk_id, rnew) = entity_upsert("RegistryKey", rkey, .Some(host_id), "${kp}\\${nm}")?
+        if rnew { n_ent += 1u64 }
+        if edge_insert(rk_id, host_id, "on_host", fid, "norm.reg.run_key", 1.0f64, true, tns)? { n_edge += 1u64 }
+        if !cmd.is_empty() {
+            let (file_id, fnew) = entity_upsert("File", key_path(hostname.clone(), cmd.clone()), .Some(host_id), leaf(cmd.clone()))?
+            if fnew { n_ent += 1u64 }
+            if edge_insert(rk_id, file_id, "autorun", fid, "norm.reg.run_key", 1.0f64, true, tns)? { n_edge += 1u64 }
+        }
+    }
+    let sam = sql"SELECT id, attrs, COALESCE(time_ns, 0) AS time_ns FROM facts WHERE kind = 'win.reg.account' ORDER BY id".query_as<RegFact>()?
+    for f in sam {
+        n_facts += 1u64
+        let hostname = attr_field(f.attrs.clone(), "host".clone()) ?? "unknown".clone()
+        let nm = attr_field(f.attrs.clone(), "name".clone()) ?? "".clone()
+        if !nm.is_empty() {
+            let (_id, unew) = entity_upsert("User", key_acct(hostname.clone(), nm.clone()), .None, nm.clone())?
+            if unew { n_ent += 1u64 }
+        }
+    }
+    NormStats { entities: n_ent, edges: n_edge, facts_scanned: n_facts }
+}
+
 test "norm keys are canonical" {
     assert canon_logon_id("0x00000000000003e7") == "0x3e7"
     assert canon_logon_id("0X8F3A1") == "0x8f3a1"

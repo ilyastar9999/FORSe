@@ -132,6 +132,16 @@ priv fn cmd_add(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
                         "no readable NTFS volume (MBR partitions: ${vols})",
                     )?
                 }
+            } else if det.format is forse.core.Format.RegistryHive {
+                let bytes = std.sys.Fs.read(f)?
+                let (hkind, nf) = forse.core.ingest_hive(bytes.view_of(), sha, eid, host)?
+                let _ = forse.core.insert_coverage(
+                    eid,
+                    "win.reg@0.1.0",
+                    "ok",
+                    "hive_kind=${hkind} facts=${nf}",
+                )?
+                say("hive: kind=${hkind}, facts ${nf}")
             }
             let short = sha[0u64..12u64].clone()
             say("added  ${size}  ${det.format.as_str()}  by ${det.how}  ${short}  ${f}")
@@ -241,6 +251,8 @@ priv fn cmd_analyze(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     forse.core.init_schema()?
     let st = forse.core.analyze_evtx()?
     say("analyze: facts scanned ${st.facts_scanned}, new entities ${st.entities}, new edges ${st.edges}")
+    let sr = forse.core.analyze_reg()?
+    say("analyze: registry facts ${sr.facts_scanned}, new entities ${sr.entities}, new edges ${sr.edges}")
     let rs = forse.core.run_rules()?
     say("rules: ${rs.rules} rules, new findings ${rs.findings}")
     0u8

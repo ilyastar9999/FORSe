@@ -1,0 +1,310 @@
+/// Windows registry hive (regf) reader: header, cells, nk keys, vk values, subkey lists.
+namespace forse.core
+
+pub const REGF_HBIN_BASE: u64 = 0x1000u64
+/// Max value bytes copied out of a hive (large REG_BINARY values are truncated).
+pub const REGF_MAX_VALUE: u64 = 4096u64
+
+pub struct RegfHive {
+    /// Absolute offset of the root `nk` record (after its 4-byte cell header).
+    pub root: u64
+    pub major: u64
+    pub minor: u64
+}
+
+pub struct RegfVal {
+    pub name: str
+    pub ty: u64
+    /// Byte length of the value data (after dereferencing inline/data cell).
+    pub len: u64
+    pub data: Vec<u8>
+    /// vk record offset (absolute) — evidence pointer for this value.
+    pub vk: u64
+}
+
+pub fn regf_open(d: [u8]) -> Option<RegfHive> {
+    if d.len() < REGF_HBIN_BASE || !std.bytes.starts_with(d, b"regf") {
+        return .None
+    }
+    let root_rel = rd32(d, 0x24u64)
+    .Some(RegfHive { root: REGF_HBIN_BASE + root_rel + 4u64, major: rd32(d, 0x14u64), minor: rd32(d, 0x18u64) })
+}
+
+priv fn nk_flags(d: [u8], a: u64) -> u64 {
+    rd16(d, a + 2u64)
+}
+
+/// Key name of the `nk` record at absolute offset `a`.
+pub fn regf_key_name(d: [u8], a: u64) -> str {
+    if !has(d, a + 0x4cu64, 2u64) {
+        return "".clone()
+    }
+    let n = rd16(d, a + 0x48u64)
+    let flags = nk_flags(d, a)
+    let start = a + 0x4cu64
+    if !has(d, start, n) {
+        return "".clone()
+    }
+    if (flags & 0x20u64) != 0u64 {
+        let b = std.bytes.Bytes.new()
+        let i: u64 = 0u64
+        while i < n {
+            b.push_byte(d[start + i])
+            i += 1u64
+        }
+        b.to_str() ?? ""
+    } else {
+        let b = std.bytes.Bytes.new()
+        push_utf16(mut b, d, start, n / 2u64)
+        b.to_str() ?? ""
+    }
+}
+
+/// Last-written FILETIME of the `nk` record (0 when absent).
+pub fn regf_key_time(d: [u8], a: u64) -> u64 {
+    if !has(d, a + 12u64, 8u64) {
+        return 0u64
+    }
+    rd64(d, a + 4u64)
+}
+
+priv fn collect_list(d: [u8], rel: u64, mut out: Vec<u64>) {
+    let ca = REGF_HBIN_BASE + rel + 4u64
+    if !has(d, ca, 4u64) {
+        return
+    }
+    let s0 = d[ca]
+    let s1 = d[ca + 1u64]
+    let count = rd16(d, ca + 2u64)
+    if (s0 == 'l' && s1 == 'f') || (s0 == 'l' && s1 == 'h') {
+        let i: u64 = 0u64
+        while i < count {
+            let p = ca + 4u64 + i * 8u64
+            if has(d, p, 4u64) {
+                out.push(REGF_HBIN_BASE + rd32(d, p) + 4u64)
+            }
+            i += 1u64
+        }
+    } else if s0 == 'l' && s1 == 'i' {
+        let i: u64 = 0u64
+        while i < count {
+            let p = ca + 4u64 + i * 4u64
+            if has(d, p, 4u64) {
+                out.push(REGF_HBIN_BASE + rd32(d, p) + 4u64)
+            }
+            i += 1u64
+        }
+    } else if s0 == 'r' && s1 == 'i' {
+        let i: u64 = 0u64
+        while i < count {
+            let p = ca + 4u64 + i * 4u64
+            if has(d, p, 4u64) {
+                collect_list(d, rd32(d, p), mut out)
+            }
+            i += 1u64
+        }
+    }
+}
+
+/// Absolute offsets of the `nk` records of all subkeys of `nk`.
+pub fn regf_subkeys(d: [u8], nk: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    if !has(d, nk + 0x20u64, 8u64) {
+        return out
+    }
+    let n = rd32(d, nk + 0x14u64)
+    let l = rd32(d, nk + 0x1cu64)
+    if n == 0u64 || l == 0xffffffffu64 {
+        return out
+    }
+    collect_list(d, l, mut out)
+    out
+}
+
+/// Values (`vk` records) of the key at `nk`.
+pub fn regf_values(d: [u8], nk: u64) -> Vec<RegfVal> {
+    let out: Vec<RegfVal> = Vec.new()
+    if !has(d, nk + 0x2cu64, 4u64) {
+        return out
+    }
+    let n = rd32(d, nk + 0x24u64)
+    let l = rd32(d, nk + 0x28u64)
+    if n == 0u64 || l == 0xffffffffu64 {
+        return out
+    }
+    let la = REGF_HBIN_BASE + l + 4u64
+    let i: u64 = 0u64
+    while i < n {
+        let p = la + i * 4u64
+        if !has(d, p, 4u64) {
+            i = n
+        } else {
+            let vk = REGF_HBIN_BASE + rd32(d, p) + 4u64
+            if has(d, vk, 0x14u64) {
+                let nl = rd16(d, vk + 2u64)
+                let ds = rd32(d, vk + 4u64)
+                let doref = rd32(d, vk + 8u64)
+                let ty = rd32(d, vk + 12u64)
+                let flags = rd16(d, vk + 0x10u64)
+                let name: str = if nl == 0u64 {
+                    "".clone()
+                } else if !has(d, vk + 0x14u64, nl) {
+                    "".clone()
+                } else if (flags & 1u64) != 0u64 {
+                    let b = std.bytes.Bytes.new()
+                    let j: u64 = 0u64
+                    while j < nl {
+                        b.push_byte(d[vk + 0x14u64 + j])
+                        j += 1u64
+                    }
+                    b.to_str() ?? ""
+                } else {
+                    let b = std.bytes.Bytes.new()
+                    push_utf16(mut b, d, vk + 0x14u64, nl / 2u64)
+                    b.to_str() ?? ""
+                }
+                let data = Vec.new()
+                let inline = (ds & 0x80000000u64) != 0u64
+                let vlen = ds & 0x7fffffffu64
+                let cap: u64 = if vlen < REGF_MAX_VALUE { vlen } else { REGF_MAX_VALUE }
+                if inline {
+                    let k: u64 = 0u64
+                    while k < cap && k < 4u64 {
+                        data.push(d[vk + 8u64 + k])
+                        k += 1u64
+                    }
+                } else {
+                    let da = REGF_HBIN_BASE + doref + 4u64
+                    if has(d, da, cap) {
+                        let k: u64 = 0u64
+                        while k < cap {
+                            data.push(d[da + k])
+                            k += 1u64
+                        }
+                    }
+                }
+                out.push(RegfVal { name, ty, len: vlen, data, vk })
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Look up a subkey by name (case-insensitive).
+pub fn regf_child(d: [u8], nk: u64, name: str) -> Option<u64> {
+    let want = std.text.ascii_lower_str(name)
+    for s in regf_subkeys(d, nk) {
+        if std.text.ascii_lower_str(regf_key_name(d, s)) == want {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+/// Walk a `\`-separated path from `root`; returns the `nk` offset.
+pub fn regf_find(d: [u8], root: u64, path: str) -> Option<u64> {
+    let cur = root
+    for part in std.text.split(path, "\\") {
+        if part.is_empty() {
+            // skip empty segments
+        } else {
+            match regf_child(d, cur, part.clone()) {
+                .Some(nx) => {
+                    cur = nx
+                },
+                .None => {
+                    return .None
+                },
+            }
+        }
+    }
+    .Some(cur)
+}
+
+/// UTF-16LE value string (REG_SZ / REG_EXPAND_SZ), NUL-trimmed.
+pub fn regf_val_str(v: RegfVal) -> str {
+    let b = std.bytes.Bytes.new()
+    push_utf16(mut b, v.data.view_of(), 0u64, v.data.len() / 2u64)
+    let s = b.to_str() ?? ""
+    clean_str(s)
+}
+
+pub fn regf_val_u32(v: RegfVal) -> u64 {
+    if v.data.len() >= 4u64 {
+        let dv = v.data.view_of()
+        rd32(dv, 0u64)
+    } else {
+        0u64
+    }
+}
+
+/// Value of `name` in the key `nk`, if present.
+pub fn regf_get(d: [u8], nk: u64, name: str) -> Option<RegfVal> {
+    let want = std.text.ascii_lower_str(name)
+    for v in regf_values(d, nk) {
+        if std.text.ascii_lower_str(v.name.clone()) == want {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+test "regf reads the lab SYSTEM hive services" {
+    provide { std.sys.Host } {
+        let lab = std.sys.Env.var("FORSE_LAB") ?? "/srv/forse-lab"
+        let p = "${lab}/artifacts/Support/system.save"
+        if std.sys.Fs.exists(p) ?? false {
+            let data = std.sys.Fs.read(p)?
+            let d: [u8] = data.view_of()
+            let hive = match regf_open(d) {
+                .Some(h) => h,
+                .None => return,
+            }
+            assert hive.major == 1u64
+            assert regf_key_name(d, hive.root) == "ROOT"
+            let svc = match regf_find(d, hive.root, "ControlSet001\\Services") {
+                .Some(x) => x,
+                .None => assert false,
+            }
+            let kids = regf_subkeys(d, svc)
+            assert kids.len() > 500u64
+            let ss = match regf_child(d, svc, "SupportSvc") {
+                .Some(x) => x,
+                .None => assert false,
+            }
+            let ip = match regf_get(d, ss, "ImagePath") {
+                .Some(x) => x,
+                .None => assert false,
+            }
+            assert regf_val_str(ip) == "C:\\ProgramData\\Temp\\Support\\run.bat"
+            let st = match regf_get(d, ss, "Start") {
+                .Some(x) => x,
+                .None => assert false,
+            }
+            assert regf_val_u32(st) == 2u64
+            assert regf_key_time(d, ss) > 116444736000000000u64
+        }
+    }
+}
+
+test "regf reads the lab SAM account names" {
+    provide { std.sys.Host } {
+        let lab = std.sys.Env.var("FORSE_LAB") ?? "/srv/forse-lab"
+        let p = "${lab}/artifacts/Support/sam.save"
+        if std.sys.Fs.exists(p) ?? false {
+            let data = std.sys.Fs.read(p)?
+            let d: [u8] = data.view_of()
+            let hive = match regf_open(d) {
+                .Some(h) => h,
+                .None => return,
+            }
+            let names = match regf_find(d, hive.root, "SAM\\Domains\\Account\\Users\\Names") {
+                .Some(x) => x,
+                .None => return,
+            }
+            assert regf_child(d, names, "svc_backup") is .Some(_)
+            assert regf_find(d, hive.root, "SAM\\Domains\\Account\\Users\\Names\\svc_backup") is .Some(_)
+        }
+    }
+}

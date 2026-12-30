@@ -1,0 +1,228 @@
+/// Registry artifact extraction: services (SYSTEM), accounts (SAM), Run keys (SOFTWARE/NTUSER)
+/// and ingestion of those facts into the case.
+namespace forse.core
+
+pub const REG_PLUGIN: str = "win.reg@0.1.0"
+
+pub struct RegService {
+    pub name: str
+    pub image_path: str
+    pub start: u64
+    pub svc_type: u64
+    pub display: str
+    pub object_name: str
+    pub nk: u64
+}
+
+pub struct RegAccount {
+    pub name: str
+    pub rid: u64
+    pub nk: u64
+}
+
+pub struct RegRun {
+    pub key_path: str
+    pub name: str
+    pub command: str
+    pub nk: u64
+}
+
+/// JSON-escape a string (no surrounding quotes).
+pub fn jstr(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c < 0x20u8 {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+/// Hive kind from its root subkeys: SYSTEM, SAM, SOFTWARE, NTUSER or generic.
+pub fn hive_kind(d: [u8], h: RegfHive) -> str {
+    if regf_child(d, h.root, "ControlSet001") is .Some(_) || regf_child(d, h.root, "Select") is .Some(_) {
+        return "SYSTEM".clone()
+    }
+    if regf_child(d, h.root, "SAM") is .Some(_) {
+        return "SAM".clone()
+    }
+    if regf_child(d, h.root, "Microsoft") is .Some(_) || regf_child(d, h.root, "Classes") is .Some(_) {
+        return "SOFTWARE".clone()
+    }
+    if regf_child(d, h.root, "Software") is .Some(_) {
+        return "NTUSER".clone()
+    }
+    "generic".clone()
+}
+
+/// Name of the current control set subkey (ControlSet001, or the first ControlSetNNN).
+pub fn current_control_set(d: [u8], h: RegfHive) -> Option<str> {
+    if regf_child(d, h.root, "ControlSet001") is .Some(_) {
+        return .Some("ControlSet001".clone())
+    }
+    for s in regf_subkeys(d, h.root) {
+        let nm = std.text.ascii_lower_str(regf_key_name(d, s))
+        if nm.starts_with("controlset") {
+            return .Some(regf_key_name(d, s))
+        }
+    }
+    .None
+}
+
+/// Services of a SYSTEM hive (CurrentControlSet\Services\*).
+pub fn winreg_services(d: [u8], h: RegfHive) -> Vec<RegService> {
+    let out: Vec<RegService> = Vec.new()
+    let .Some(ccs) = current_control_set(d, h) else { return out }
+    let .Some(svc) = regf_find(d, h.root, "${ccs}\\Services") else { return out }
+    for k in regf_subkeys(d, svc) {
+        let name = regf_key_name(d, k)
+        if name.is_empty() {
+            // skip
+        } else {
+            let image_path: str = match regf_get(d, k, "ImagePath") {
+                .Some(v) => regf_val_str(v),
+                .None => "".clone(),
+            }
+            let start: u64 = match regf_get(d, k, "Start") {
+                .Some(v) => regf_val_u32(v),
+                .None => 0u64,
+            }
+            let svc_type: u64 = match regf_get(d, k, "Type") {
+                .Some(v) => regf_val_u32(v),
+                .None => 0u64,
+            }
+            let display: str = match regf_get(d, k, "DisplayName") {
+                .Some(v) => regf_val_str(v),
+                .None => "".clone(),
+            }
+            let object_name: str = match regf_get(d, k, "ObjectName") {
+                .Some(v) => regf_val_str(v),
+                .None => "".clone(),
+            }
+            if !image_path.is_empty() {
+                out.push(RegService { name, image_path, start, svc_type, display, object_name, nk: k })
+            }
+        }
+    }
+    out
+}
+
+/// Local accounts of a SAM hive (SAM\Domains\Account\Users\Names\*), with RIDs.
+pub fn winreg_users(d: [u8], h: RegfHive) -> Vec<RegAccount> {
+    let out: Vec<RegAccount> = Vec.new()
+    let .Some(names) = regf_find(d, h.root, "SAM\\Domains\\Account\\Users\\Names") else { return out }
+    for k in regf_subkeys(d, names) {
+        let name = regf_key_name(d, k)
+        let rid: u64 = 0u64
+        for v in regf_values(d, k) {
+            if v.name.is_empty() && v.ty == 4u64 {
+                rid = regf_val_u32(v)
+            }
+        }
+        if !name.is_empty() {
+            out.push(RegAccount { name, rid, nk: k })
+        }
+    }
+    out
+}
+
+/// Run / RunOnce autoruns of a SOFTWARE or NTUSER hive.
+pub fn winreg_run_keys(d: [u8], h: RegfHive) -> Vec<RegRun> {
+    let out: Vec<RegRun> = Vec.new()
+    let base = if hive_kind(d, h) == "SOFTWARE" {
+        "Microsoft\\Windows\\CurrentVersion"
+    } else {
+        "Software\\Microsoft\\Windows\\CurrentVersion"
+    }
+    for leaf in ["Run".clone(), "RunOnce".clone()] {
+        let path = "${base}\\${leaf}"
+        match regf_find(d, h.root, path.clone()) {
+            .Some(k) => {
+                for v in regf_values(d, k) {
+                    if !v.name.is_empty() && (v.ty == 1u64 || v.ty == 2u64) {
+                        out.push(RegRun {
+                            key_path: path.clone(),
+                            name: v.name.clone(),
+                            command: regf_val_str(v.clone()),
+                            nk: k,
+                        })
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+priv fn safe_host(host: Option<str>) -> str {
+    match host {
+        .Some(h) => h.trim().clone(),
+        .None => "unknown".clone(),
+    }
+}
+
+/// Parse a hive buffer and write its artifacts as facts. Returns (kind_code, facts_inserted).
+/// kind_code: 1=SYSTEM services, 2=SAM accounts, 3=SOFTWARE/NTUSER run keys, 0=unrecognized.
+pub fn ingest_hive(d: [u8], sha: str, evidence_id: i64, host: Option<str>) -> (u64, u64) needs { sql.Db } fails { sql.Error } {
+    let hive = match regf_open(d) {
+        .Some(h) => h,
+        .None => return (0u64, 0u64),
+    }
+    let hostname = safe_host(host)
+    let kind = hive_kind(d, hive)
+    let inserted: u64 = 0u64
+    let code: u64 = 0u64
+    if kind == "SYSTEM" {
+        code = 1u64
+        let ccs = current_control_set(d, hive) ?? "ControlSet001".clone()
+        for s in winreg_services(d, hive) {
+            let loc = "regf.nk@${ccs}\\Services\\${s.name}"
+            let key = fact_key(sha, loc.clone(), "win.reg.service".clone(), REG_PLUGIN)
+            let attrs = "{\"host\":\"${jstr(hostname.clone())}\",\"name\":\"${jstr(s.name.clone())}\",\"image_path\":\"${jstr(s.image_path.clone())}\",\"start\":${s.start},\"service_type\":${s.svc_type},\"display_name\":\"${jstr(s.display.clone())}\",\"object_name\":\"${jstr(s.object_name.clone())}\",\"key_offset\":${s.nk}}"
+            let ns = filetime_to_unix_ns(regf_key_time(d, s.nk))
+            let t: Option<i64> = if ns > 0i64 { .Some(ns) } else { .None }
+            if insert_fact(key, "win.reg.service".clone(), evidence_id, loc, t, "source", REG_PLUGIN, attrs, 1.0f64)? {
+                inserted += 1u64
+            }
+        }
+    } else if kind == "SAM" {
+        code = 2u64
+        for a in winreg_users(d, hive) {
+            let loc = "regf.nk@SAM\\Domains\\Account\\Users\\Names\\${a.name}"
+            let key = fact_key(sha, loc.clone(), "win.reg.account".clone(), REG_PLUGIN)
+            let attrs = "{\"host\":\"${jstr(hostname.clone())}\",\"name\":\"${jstr(a.name.clone())}\",\"rid\":${a.rid}}"
+            if insert_fact(key, "win.reg.account".clone(), evidence_id, loc, .None, "unknown", REG_PLUGIN, attrs, 1.0f64)? {
+                inserted += 1u64
+            }
+        }
+    } else if kind == "SOFTWARE" || kind == "NTUSER" {
+        code = 3u64
+        for r in winreg_run_keys(d, hive) {
+            let loc = "regf.nk@${r.key_path}\\${r.name}"
+            let key = fact_key(sha, loc.clone(), "win.reg.run_key".clone(), REG_PLUGIN)
+            let attrs = "{\"host\":\"${jstr(hostname.clone())}\",\"key_path\":\"${jstr(r.key_path.clone())}\",\"name\":\"${jstr(r.name.clone())}\",\"command\":\"${jstr(r.command.clone())}\"}"
+            let ns = filetime_to_unix_ns(regf_key_time(d, r.nk))
+            let t: Option<i64> = if ns > 0i64 { .Some(ns) } else { .None }
+            if insert_fact(key, "win.reg.run_key".clone(), evidence_id, loc, t, "source", REG_PLUGIN, attrs, 1.0f64)? {
+                inserted += 1u64
+            }
+        }
+    }
+    (code, inserted)
+}

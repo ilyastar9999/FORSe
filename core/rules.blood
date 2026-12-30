@@ -296,6 +296,47 @@ priv fn rule_task_created() -> u64 needs { sql.Db } fails { sql.Error } {
     n
 }
 
+/// Rule: registry service (SYSTEM hive) whose ImagePath is in a writable directory.
+priv fn rule_reg_service_writable() -> u64 needs { sql.Db } fails { sql.Error } {
+    let n: u64 = 0u64
+    for f in facts_of_kind("win.reg.service".clone())? {
+        let svc = attr_field(f.attrs.clone(), "name".clone()) ?? "?".clone()
+        let ipath = attr_field(f.attrs.clone(), "image_path".clone()) ?? "".clone()
+        let low = std.text.ascii_lower_str(ipath.clone())
+        let bad = low.contains("\\users\\") || low.contains("\\programdata\\") || low.contains("\\appdata\\") || low.contains("\\temp\\") || low.contains("\\public\\") || low.contains("\\perflogs\\")
+        let known = low.contains("windows defender") || low.contains("\\temp\\pme")
+        if bad && !known {
+            let title = "Registry service pointing to a writable location: ${svc} (${ipath})"
+            let fj = "[${f.id}]"
+            if finding_add("high".clone(), title, "[\"T1543.003\"]".clone(), "corr.reg_service_writable".clone(), fj, f.time_ns)? {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
+/// Rule: Run/RunOnce value that launches a script host with hidden/encoded payload.
+priv fn rule_reg_run_key_suspicious() -> u64 needs { sql.Db } fails { sql.Error } {
+    let n: u64 = 0u64
+    for f in facts_of_kind("win.reg.run_key".clone())? {
+        let name = attr_field(f.attrs.clone(), "name".clone()) ?? "?".clone()
+        let cmd = attr_field(f.attrs.clone(), "command".clone()) ?? "".clone()
+        let low = std.text.ascii_lower_str(cmd.clone())
+        let has_ps = low.contains("powershell") || low.contains("wscript") || low.contains("cscript") || low.contains("mshta") || low.contains("cmd.exe")
+        let stealth = low.contains("frombase64string") || low.contains("-enc") || low.contains(" -w hidden") || low.contains("iex") || low.contains("hidden")
+        if has_ps && stealth {
+            let short_cmd: str = if cmd.len() > 160u64 { cmd[0u64..160u64].clone() } else { cmd.clone() }
+            let title = "Suspicious Run key: ${name} -> ${short_cmd}"
+            let fj = "[${f.id}]"
+            if finding_add("high".clone(), title, "[\"T1547.001\",\"T1059.001\"]".clone(), "corr.reg_run_key_suspicious".clone(), fj, f.time_ns)? {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
 /// Run every correlation rule. Idempotent: existing (rule, title) pairs are skipped.
 pub fn run_rules() -> RuleStats needs { sql.Db } fails { sql.Error } {
     let n: u64 = 0u64
@@ -308,7 +349,9 @@ pub fn run_rules() -> RuleStats needs { sql.Db } fails { sql.Error } {
     n += rule_explicit_creds()?
     n += rule_local_admin_add()?
     n += rule_task_created()?
-    RuleStats { findings: n, rules: 9u64 }
+    n += rule_reg_service_writable()?
+    n += rule_reg_run_key_suspicious()?
+    RuleStats { findings: n, rules: 11u64 }
 }
 
 test "private ip classifier" {
