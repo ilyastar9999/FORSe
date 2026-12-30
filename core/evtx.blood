@@ -783,9 +783,10 @@ priv fn parse_data_entries(x: str) -> Vec<EvtxField> {
                                 more = false
                             } else {
                                 let lt = lt_opt ?? 0u64
-                                let val = x[vstart..lt].clone()
+                                let vraw = x[vstart..lt].clone()
+                                let val = vraw.trim().clone()
                                 let name_opt = attr_value(x, "Name=\"", dpos, g)
-                                let name = if name_opt is .Some(n) { n } else { "" }
+                                let name = if name_opt is .Some(n) { n.trim().clone() } else { "".clone() }
                                 data.push(EvtxField { name, value: val })
                                 q = lt
                             }

@@ -1,0 +1,261 @@
+/// Correlation rules over facts/entities: emit findings (severity, title, ATT&CK, rule, facts).
+namespace forse.core
+
+@derive(Copy, Show)
+pub struct RuleStats {
+    pub findings: u64,
+    pub rules: u64,
+}
+
+@derive(sql.Row)
+priv struct RFact {
+    id: i64
+    attrs: str
+    time_ns: i64
+    channel: str
+}
+
+/// Insert a finding once per (rule, title). Returns true when added.
+pub fn finding_add(
+    severity: str,
+    title: str,
+    attack_json: str,
+    rule: str,
+    facts_json: str,
+    t_ns: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let ex = sql"SELECT count(*) FROM findings WHERE rule = ${rule} AND title = ${title}".scalar<i64>()?
+    if ex > 0i64 {
+        return false
+    }
+    let _ = sql"INSERT INTO findings (severity, title, attack, rule, facts, edges, t_ns, status) VALUES (${severity}, ${title}, ${attack_json}, ${rule}, ${facts_json}, '[]', ${t_ns}, 'new')".exec()?
+    true
+}
+
+priv fn is_private_ip(ip: str) -> bool {
+    if ip.is_empty() || ip == "-" || ip == "::1" || ip == "0.0.0.0" || ip == "127.0.0.1" {
+        return true
+    }
+    if ip.starts_with("10.") || ip.starts_with("192.168.") || ip.starts_with("127.") || ip.starts_with("169.254.") || ip.starts_with("fe80:") {
+        return true
+    }
+    if ip.starts_with("172.") {
+        let rest = ip[4u64..].clone()
+        let rb = std.bytes.of_str(rest.clone())
+        let d = std.bytes.find_byte(rb.view_of(), 0u64, rest.len(), '.')
+        if d == 0u64 || d >= rest.len() {
+            return false
+        }
+        let seg = rest[0u64..d].clone()
+        let n = std.num.parse_i64(seg) ?? -1i64
+        return n >= 16i64 && n <= 31i64
+    }
+    false
+}
+
+priv fn facts_of_kind(kind: str) -> Vec<RFact> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, attrs, COALESCE(time_ns, 0) AS time_ns, COALESCE(json_extract(attrs, '$.channel'), '') AS channel FROM facts WHERE kind = ${kind} ORDER BY time_ns".query_as<RFact>()?
+}
+
+priv fn index_of(xs: Vec<str>, want: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == want {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Rule: Security log cleared (1102) or System log cleared (104).
+priv fn rule_log_cleared() -> u64 needs { sql.Db } fails { sql.Error } {
+    let n: u64 = 0u64
+    for f in facts_of_kind("win.evtx.1102".clone())? {
+        let fj = "[${f.id}]"
+        if finding_add("high", "Security event log cleared (1102)".clone(), "[\"T1070.001\"]".clone(), "corr.log_cleared".clone(), fj, f.time_ns)? {
+            n += 1u64
+        }
+    }
+    for f in facts_of_kind("win.evtx.104".clone())? {
+        if f.channel == "System" {
+            let fj = "[${f.id}]"
+            if finding_add("high", "System event log cleared (104)".clone(), "[\"T1070.001\"]".clone(), "corr.log_cleared".clone(), fj, f.time_ns)? {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
+/// Rule: local/domain account created (4720).
+priv fn rule_account_created() -> u64 needs { sql.Db } fails { sql.Error } {
+    let n: u64 = 0u64
+    for f in facts_of_kind("win.evtx.4720".clone())? {
+        let pairs = pairs_of(f.attrs.clone())
+        let acct = pv(pairs.clone(), "TargetUserName".clone()) ?? "?".clone()
+        if acct == "krbtgt" {
+            continue
+        }
+        let title = "Account created: ${acct}"
+        let fj = "[${f.id}]"
+        if finding_add("medium".clone(), title, "[\"T1136.001\"]".clone(), "corr.account_created".clone(), fj, f.time_ns)? {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// Rule: member added to a privileged group (4728).
+priv fn rule_priv_group() -> u64 needs { sql.Db } fails { sql.Error } {
+    let n: u64 = 0u64
+    for f in facts_of_kind("win.evtx.4728".clone())? {
+        let pairs = pairs_of(f.attrs.clone())
+        let grp = pv(pairs.clone(), "TargetUserName".clone()) ?? "".clone()
+        let member = pv(pairs.clone(), "MemberName".clone()) ?? "?".clone()
+        let privileged = grp == "Domain Admins" || grp == "Enterprise Admins" || grp == "Administrators" || grp == "Account Operators" || grp == "Backup Operators" || grp == "Schema Admins"
+        if privileged {
+            let title = "Privileged group change: ${member} -> ${grp}"
+            let fj = "[${f.id}]"
+            if finding_add("high".clone(), title, "[\"T1098\"]".clone(), "corr.priv_group_add".clone(), fj, f.time_ns)? {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
+/// Rule: >= 3 failed logons for one account (4625 in Security).
+priv fn rule_bruteforce() -> u64 needs { sql.Db } fails { sql.Error } {
+    let n: u64 = 0u64
+    let fails = facts_of_kind("win.evtx.4625".clone())?
+    let names: Vec<str> = Vec.new()
+    let counts: Vec<i64> = Vec.new()
+    let times: Vec<i64> = Vec.new()
+    let ids: Vec<i64> = Vec.new()
+    for f in fails {
+        if f.channel != "Security" {
+            continue
+        }
+        let pairs = pairs_of(f.attrs.clone())
+        let .Some(uname) = pv(pairs.clone(), "TargetUserName".clone()) else { continue }
+        let idx = index_of(names.clone(), uname.clone())
+        if idx is .Some(ix) {
+            let i = ix
+            counts[i] = counts[i] + 1i64
+            if f.time_ns > times[i] {
+                times[i] = f.time_ns
+            }
+        } else {
+            names.push(uname.clone())
+            counts.push(1i64)
+            times.push(f.time_ns)
+            ids.push(f.id)
+        }
+    }
+    let i: u64 = 0u64
+    while i < names.len() {
+        if counts[i] >= 3i64 {
+            let uname = names[i].clone()
+            let c = counts[i]
+            let title = "Failed logon burst for ${uname}: ${c} attempts"
+            let fj = "[${ids[i]}]"
+            if finding_add("medium".clone(), title, "[\"T1110\"]".clone(), "corr.bruteforce".clone(), fj, times[i])? {
+                n += 1u64
+            }
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Rule: service installed whose image lives in a user-writable directory (7045).
+priv fn rule_service_user_path() -> u64 needs { sql.Db } fails { sql.Error } {
+    let n: u64 = 0u64
+    for f in facts_of_kind("win.evtx.7045".clone())? {
+        let pairs = pairs_of(f.attrs.clone())
+        let svc = pv(pairs.clone(), "ServiceName".clone()) ?? "?".clone()
+        let ipath = pv(pairs.clone(), "ImagePath".clone()) ?? "".clone()
+        let low = std.text.ascii_lower_str(ipath.clone())
+        let bad = low.contains("\\users\\") || low.contains("\\programdata\\") || low.contains("\\appdata\\") || low.contains("\\temp\\") || low.contains("\\public\\") || low.contains("\\perflogs\\")
+        if bad {
+            let title = "Service from user-writable path: ${svc} (${ipath})"
+            let fj = "[${f.id}]"
+            if finding_add("high".clone(), title, "[\"T1543.003\"]".clone(), "corr.service_user_path".clone(), fj, f.time_ns)? {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
+/// Rule: logon from a non-private address (4624 type 10 RDP or type 3 network).
+priv fn rule_external_logon() -> u64 needs { sql.Db } fails { sql.Error } {
+    let n: u64 = 0u64
+    for f in facts_of_kind("win.evtx.4624".clone())? {
+        let pairs = pairs_of(f.attrs.clone())
+        let lt = pv(pairs.clone(), "LogonType".clone()) ?? "".clone()
+        if lt != "10" && lt != "3" {
+            continue
+        }
+        let ip = pv(pairs.clone(), "IpAddress".clone()) ?? "".clone()
+        if ip.is_empty() || is_private_ip(ip.clone()) {
+            continue
+        }
+        let user = pv(pairs.clone(), "TargetUserName".clone()) ?? "?".clone()
+        let title = "Logon (type ${lt}) from external address ${ip} for ${user}"
+        let fj = "[${f.id}]"
+        let sev = if lt == "10" { "medium".clone() } else { "low".clone() }
+        let atk = if lt == "10" { "[\"T1021.001\"]".clone() } else { "[\"T1021\"]".clone() }
+        if finding_add(sev, title, atk, "corr.external_logon".clone(), fj, f.time_ns)? {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// Rule: explicit credentials used against a remote target (4648).
+priv fn rule_explicit_creds() -> u64 needs { sql.Db } fails { sql.Error } {
+    let n: u64 = 0u64
+    for f in facts_of_kind("win.evtx.4648".clone())? {
+        let pairs = pairs_of(f.attrs.clone())
+        let srv = pv(pairs.clone(), "TargetServerName".clone()) ?? "".clone()
+        let tu = pv(pairs.clone(), "TargetUserName".clone()) ?? "?".clone()
+        if srv.is_empty() || srv == "localhost" || srv == "-" {
+            continue
+        }
+        if tu.ends_with("$") {
+            continue
+        }
+        let title = "Explicit credentials for ${srv} as ${tu}"
+        let fj = "[${f.id}]"
+        if finding_add("medium".clone(), title, "[\"T1550.002\"]".clone(), "corr.explicit_creds".clone(), fj, f.time_ns)? {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// Run every correlation rule. Idempotent: existing (rule, title) pairs are skipped.
+pub fn run_rules() -> RuleStats needs { sql.Db } fails { sql.Error } {
+    let n: u64 = 0u64
+    n += rule_log_cleared()?
+    n += rule_account_created()?
+    n += rule_priv_group()?
+    n += rule_bruteforce()?
+    n += rule_service_user_path()?
+    n += rule_external_logon()?
+    n += rule_explicit_creds()?
+    RuleStats { findings: n, rules: 7u64 }
+}
+
+test "private ip classifier" {
+    assert is_private_ip("10.1.2.3") == true
+    assert is_private_ip("192.168.1.1") == true
+    assert is_private_ip("172.16.5.5") == true
+    assert is_private_ip("172.31.5.5") == true
+    assert is_private_ip("172.32.5.5") == false
+    assert is_private_ip("8.8.8.8") == false
+    assert is_private_ip("127.0.0.1") == true
+    assert is_private_ip("-") == true
+}

@@ -9,7 +9,7 @@ pub struct NormStats {
     pub facts_scanned: u64,
 }
 
-priv struct Pair {
+pub struct Pair {
     pub n: str
     pub v: str
 }
@@ -136,7 +136,7 @@ pub fn edge_insert(src: i64, dst: i64, relation: str, support: i64, rule: str, c
 }
 
 /// Decode the `data` array of an attrs JSON into (name, value) pairs.
-priv fn pairs_of(attrs_json: str) -> Vec<Pair> {
+pub fn pairs_of(attrs_json: str) -> Vec<Pair> {
     let out: Vec<Pair> = Vec.new()
     let bytes = std.bytes.of_str(attrs_json)
     let c = std.json.Cursor.new(bytes.view_of())
@@ -153,7 +153,7 @@ priv fn pairs_of(attrs_json: str) -> Vec<Pair> {
     out
 }
 
-priv fn attr_field(attrs_json: str, key: str) -> Option<str> {
+pub fn attr_field(attrs_json: str, key: str) -> Option<str> {
     let bytes = std.bytes.of_str(attrs_json)
     let c = std.json.Cursor.new(bytes.view_of())
     try {
@@ -169,7 +169,7 @@ priv fn attr_field(attrs_json: str, key: str) -> Option<str> {
     }
 }
 
-priv fn pv(pairs: Vec<Pair>, name: str) -> Option<str> {
+pub fn pv(pairs: Vec<Pair>, name: str) -> Option<str> {
     let i: u64 = 0u64
     while i < pairs.len() {
         if pairs[i].n == name {

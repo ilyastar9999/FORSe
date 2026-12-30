@@ -3,7 +3,7 @@ namespace forse.cli
 
 pub const FORSE_VERSION: str = "0.1.0"
 
-const USAGE: str = "usage:\n  forse new <case-dir>\n  forse add <case-dir> <path>... [--host NAME]\n  forse analyze <case-dir>\n  forse status <case-dir>\n  forse facts <case-dir> [--kind KIND] [--limit N]\n  forse entities <case-dir> [--kind KIND] [--limit N]\n  forse edges <case-dir> [--limit N]\n  forse version"
+const USAGE: str = "usage:\n  forse new <case-dir>\n  forse add <case-dir> <path>... [--host NAME]\n  forse analyze <case-dir>\n  forse status <case-dir>\n  forse facts <case-dir> [--kind KIND] [--limit N]\n  forse entities <case-dir> [--kind KIND] [--limit N]\n  forse edges <case-dir> [--limit N]\n  forse findings <case-dir> [--severity SEV] [--limit N]\n  forse version"
 
 @derive(Copy, Eq, Show)
 pub enum CliError {
@@ -25,6 +25,7 @@ priv fn dispatch(cmd: str, argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.
         "analyze" => cmd_analyze(argv)?,
         "entities" => cmd_entities(argv)?,
         "edges" => cmd_edges(argv)?,
+        "findings" => cmd_findings(argv)?,
         "version" | "--version" => {
             say("forse ${FORSE_VERSION}")
             0u8
@@ -235,6 +236,63 @@ priv fn cmd_analyze(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     forse.core.init_schema()?
     let st = forse.core.analyze_evtx()?
     say("analyze: facts scanned ${st.facts_scanned}, new entities ${st.entities}, new edges ${st.edges}")
+    let rs = forse.core.run_rules()?
+    say("rules: ${rs.rules} rules, new findings ${rs.findings}")
+    0u8
+}
+
+@derive(sql.Row)
+priv struct FindRow {
+    id: i64
+    severity: str
+    title: str
+    attack: str
+    rule: str
+    t_ns: Option<i64>
+}
+
+priv fn cmd_findings(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sql.Db } fails { std.sys.IoError, std.Malformed, std.json.Bad, sql.Error, CliError } {
+    if argv.len() < 2u64 {
+        fail CliError.Usage
+    }
+    let dir = argv[1u64].clone()
+    let sev: Option<str> = .None
+    let limit: i64 = 100i64
+    let i: u64 = 2u64
+    while i < argv.len() {
+        let a = argv[i].clone()
+        if a == "--severity" {
+            sev = .Some(argv[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--limit" {
+            limit = std.num.parse_i64(argv[i + 1u64].clone()) ?? 100i64
+            i += 2u64
+        } else if a == "--with-edges" {
+            i += 1u64
+        } else {
+            fail CliError.Usage
+        }
+    }
+    if !(forse.core.manifest_exists(dir)?) {
+        fail CliError.NotACase
+    }
+    forse.core.init_schema()?
+    let order = "CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END"
+    let _ = order
+    if sev is .Some(s0) {
+        let rows = sql"SELECT id, severity, title, attack, rule, t_ns FROM findings WHERE severity = ${s0} ORDER BY id LIMIT ${limit}".query_as<FindRow>()?
+        for r in rows {
+            say("[${r.severity}] ${r.title}  ${r.attack}  rule=${r.rule}  id=${r.id}")
+        }
+    } else {
+        let rows = sql"SELECT id, severity, title, attack, rule, t_ns FROM findings ORDER BY id LIMIT ${limit}".query_as<FindRow>()?
+        if rows.is_empty() {
+            say("no findings (run: forse analyze <case>)")
+        }
+        for r in rows {
+            say("[${r.severity}] ${r.title}  ${r.attack}  rule=${r.rule}  id=${r.id}")
+        }
+    }
     0u8
 }
 
