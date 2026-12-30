@@ -1,0 +1,274 @@
+/// EWF/E01 (Expert Witness Format, v1) reader: section walk, chunk table, zlib chunks.
+namespace forse.core
+
+@derive(Copy, Eq, Show)
+pub enum EwfError {
+    NotEwf,
+    NoVolume,
+    NoTable,
+}
+
+@derive(Copy, Show)
+pub struct EwfChunkRef {
+    /// Segment index (0 = .E01).
+    pub seg: u64
+    /// File offset of the chunk data inside its segment file.
+    pub off: u64
+    /// Bit 31 of the table entry: chunk is a zlib (RFC 1950) stream.
+    pub compressed: bool
+}
+
+pub struct EwfImage {
+    pub seg_paths: Vec<str>
+    /// Chunk size in bytes (sectors per chunk * bytes per sector, usually 32768).
+    pub chunk_size: u64
+    pub chunk_count: u64
+    pub media_size: u64
+    pub chunks: Vec<EwfChunkRef>
+}
+
+// rd16/rd32/rd64 live in evtx.blood (same namespace)
+
+priv fn cstr16(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let done = false
+    while i < b.len() && i < 16u64 && !done {
+        let c = b[i]
+        if c == 0u8 {
+            done = true
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn read_at(path: str, off: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if len == 0u64 {
+        return Vec.new()
+    }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.read_exact_at(fd, off, len)?
+}
+
+priv fn file_len(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?.len
+}
+
+/// Sibling segment paths of a split E01 set (`.E01`, `.E02`, ...), sorted.
+pub fn ewf_segments(first: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = Vec.new()
+    let dir = std.path.parent(first) ?? "."
+    let base = basename(first)
+    let stem = strip_ext(base)
+    let entries = std.sys.Fs.list(dir)?
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i].clone()
+        let name = e.name
+        // stem + "." + 3-letter segment extension (E01, E02, ..., L01): skip .E01.txt and friends
+        if e.kind is std.sys.FileKind.File && name.len() == stem.len() + 4u64 && name.starts_with(stem) {
+            if name.byte(stem.len()) == '.' {
+                out.push(std.path.join(dir, name))
+            }
+        }
+        i += 1u64
+    }
+    out.sort()
+    out
+}
+
+priv fn strip_ext(name: str) -> str {
+    let dot = std.bytes.rfind_byte(name, '.')
+    match dot {
+        .Some(d) => name[0u64..d].clone(),
+        .None => name.clone(),
+    }
+}
+
+/// Open an E01 set (first segment path) and read its chunk table.
+pub fn ewf_open(first: str) -> EwfImage needs { std.sys.Fs } fails { std.sys.IoError, EwfError } {
+    let segs = ewf_segments(first)?
+    if segs.is_empty() {
+        fail EwfError.NotEwf
+    }
+    let chunks: Vec<EwfChunkRef> = Vec.new()
+    let chunk_size: u64 = 0
+    let media_size: u64 = 0
+    let chunk_count: u64 = 0
+    let si: u64 = 0
+    while si < segs.len() {
+        let path = segs[si].clone()
+        let fsize = file_len(path)?
+        if fsize >= 13u64 {
+            let hdr = read_at(path, 0u64, 13u64)?
+            if !std.bytes.starts_with(hdr.view_of(), b"EVF\x09\x0d\x0a\xff\x00") {
+                fail EwfError.NotEwf
+            }
+            let pos: u64 = 13u64
+            let more = true
+            while more && pos + 76u64 <= fsize {
+                let desc = read_at(path, pos, 76u64)?
+                let dd: [u8] = desc.view_of()
+                let ty = cstr16(dd[0u64..16u64])
+                let next_off = rd64(dd, 16u64)
+                if (ty == "volume" || ty == "disk") && pos + 76u64 + 40u64 <= fsize {
+                    let v = read_at(path, pos + 76u64, 40u64)?
+                    let vd: [u8] = v.view_of()
+                    chunk_count = rd32(vd, 4u64)
+                    let spc = rd32(vd, 8u64)
+                    let bps = rd32(vd, 12u64)
+                    let sectors = rd64(vd, 16u64)
+                    if spc > 0u64 && bps > 0u64 {
+                        chunk_size = spc * bps
+                    }
+                    media_size = sectors * bps
+                } else if ty == "table" && pos + 76u64 + 24u64 <= fsize {
+                    let th = read_at(path, pos + 76u64, 24u64)?
+                    let n = rd32(th.view_of(), 0u64)
+                    if n > 0u64 && n < 1048576u64 && pos + 76u64 + 24u64 + n * 4u64 <= fsize {
+                        let ent = read_at(path, pos + 76u64 + 24u64, n * 4u64)?
+                        let ed: [u8] = ent.view_of()
+                        let i: u64 = 0
+                        while i < n {
+                            let e = rd32(ed, i * 4u64)
+                            chunks.push(EwfChunkRef {
+                                seg: si,
+                                off: e & 0x7fffffffu64,
+                                compressed: (e & 0x80000000u64) != 0u64,
+                            })
+                            i += 1u64
+                        }
+                    }
+                }
+                if ty == "done" || next_off == 0u64 || next_off <= pos {
+                    more = false
+                } else {
+                    pos = next_off
+                }
+            }
+        }
+        si += 1u64
+    }
+    if chunk_size == 0u64 {
+        fail EwfError.NoVolume
+    }
+    if chunks.is_empty() {
+        fail EwfError.NoTable
+    }
+    EwfImage { seg_paths: segs, chunk_size, chunk_count, media_size, chunks }
+}
+
+/// Read media bytes `[off, off + len)` from an opened E01 set. Stops at media end.
+pub fn ewf_read(img: EwfImage, off: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = Vec.new()
+    let pos = off
+    let remaining = len
+    let done = false
+    while !done && remaining > 0u64 && pos < img.media_size {
+        let ci = pos / img.chunk_size
+        if ci >= img.chunks.len() {
+            done = true
+        } else {
+            let seg = img.chunks[ci].seg
+            let coff = img.chunks[ci].off
+            let compressed = img.chunks[ci].compressed
+            let within = pos % img.chunk_size
+            let left = img.chunk_size - within
+            let want: u64 = if left < remaining { left } else { remaining }
+            if seg >= img.seg_paths.len() {
+                done = true
+            } else {
+                let path = img.seg_paths[seg].clone()
+                let fsize = file_len(path)?
+                let win0: u64 = if compressed { img.chunk_size + 8192u64 } else { img.chunk_size + 4u64 }
+                let win: u64 = if coff >= fsize {
+                    0u64
+                } else if coff + win0 > fsize {
+                    fsize - coff
+                } else {
+                    win0
+                }
+                if win == 0u64 {
+                    done = true
+                } else {
+                    let raw = read_at(path, coff, win)?
+                    if compressed {
+                        let opts = std.compress.deflate.Options {
+                            max_out: img.chunk_size + 64u64,
+                            max_blocks: 1000000u64,
+                            size_hint: img.chunk_size,
+                        }
+                        let plain = Vec.new()
+                        let okp = true
+                        match try { std.compress.deflate.inflate_zlib_consumed_into(raw.view_of(), opts, mut plain)? } {
+                            .Ok(_st) => {},
+                            .Err(_e) => {
+                                okp = false
+                            },
+                        }
+                        if okp && within + want <= plain.len() {
+                            out.push_bytes(plain.view_of()[within..within + want])
+                        } else {
+                            done = true
+                        }
+                    } else if within + want <= raw.len() {
+                        out.push_bytes(raw.view_of()[within..within + want])
+                    } else {
+                        done = true
+                    }
+                    if !done {
+                        pos += want
+                        remaining -= want
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+test "ewf segment naming and cstr16" {
+    assert cstr16(b"volume\0\0\0\0\0\0\0\0\0\0") == "volume"
+    assert cstr16(b"table\0xxxxxxxxxx") == "table"
+    assert strip_ext("20200918_0347_CDrive.E01") == "20200918_0347_CDrive"
+    assert strip_ext("noext") == "noext"
+}
+
+test "ewf reader on the Szechuan DC01 image" {
+    provide { std.sys.Host } {
+        let corpus = std.sys.Env.var("FORSE_CORPUS") ?? "/srv/forse-corpus"
+        let first = "${corpus}/data/szechuan/unpacked/E01-DC01/20200918_0347_CDrive.E01"
+        if std.sys.Fs.exists(first) ?? false {
+            let img = ewf_open(first)?
+            assert img.media_size == 12079595520u64
+            assert img.chunk_size == 32768u64
+            assert img.chunks.len() == 368640u64
+            let segs = ewf_segments(first)?
+            assert segs.len() == 2u64
+            let boot = ewf_read(img, 0u64, 512u64)?
+            assert boot.len() == 512u64
+            // MBR signature
+            assert boot.view_of()[510u64] == 0x55u8 && boot.view_of()[511u64] == 0xaau8
+            // partition 0 is NTFS at LBA 2048
+            let lba0 = rd32(boot.view_of(), 446u64 + 8u64)
+            assert lba0 == 2048u64
+            let p0 = ewf_read(img, lba0 * 512u64, 512u64)?
+            assert p0.len() == 512u64
+            assert std.bytes.eq(p0.view_of()[3u64..7u64], b"NTFS")
+            // partition 1 is NTFS at LBA 718848
+            let lba1 = rd32(boot.view_of(), 446u64 + 16u64 + 8u64)
+            assert lba1 == 718848u64
+            let p1 = ewf_read(img, lba1 * 512u64, 512u64)?
+            assert std.bytes.eq(p1.view_of()[3u64..7u64], b"NTFS")
+            // a read across a chunk boundary (32768 - 10 .. 32768 + 10)
+            let mid = ewf_read(img, 32768u64 - 10u64, 20u64)?
+            assert mid.len() == 20u64
+            let direct = ewf_read(img, 32768u64, 10u64)?
+            assert std.bytes.eq(mid.view_of()[10u64..20u64], direct.view_of())
+        }
+    }
+}
