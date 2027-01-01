@@ -1,0 +1,27 @@
+{
+ "scenario": "kitchen-sink",
+ "checks": {
+  "evidence_formats": {"op": "gte", "value": 6, "desc": ">=6 distinct evidence formats (ewf x2, mem_raw x2, pcap, text, pe, unknown ext4)"},
+  "evidence_hosts": {"op": "exact", "value": 3, "desc": "exactly 3 hosts registered in evidence: CITADEL-DC01, DESKTOP-SDN1RPT, LINUX-BOX"},
+  "facts_total": {"op": "gte", "value": 150000, "desc": "combined facts of DC01 E01 + DESKTOP E01 + both mems + pcap + linux + autoruns"},
+  "facts_evtx_4624": {"op": "gte", "value": 1000, "desc": "Security 4624 facts from both E01 images"},
+  "facts_usn": {"op": "gte", "value": 1000, "desc": "USN journal facts from both E01 images"},
+  "facts_lnk": {"op": "gte", "value": 20, "desc": "LNK entries from both E01 images"},
+  "facts_pcap_flow": {"op": "gte", "value": 15000, "desc": "net.flow facts from case001.pcap"},
+  "facts_mem_pslist": {"op": "gte", "value": 40, "desc": "processes from citadeldc01.mem"},
+  "facts_mem_netscan": {"op": "gte", "value": 2000, "desc": "netscan facts from citadeldc01.mem"},
+  "facts_mem_vad": {"op": "gte", "value": 5000, "desc": "VAD facts from citadeldc01.mem"},
+  "facts_linux_ssh": {"op": "gte", "value": 10, "desc": "linux.auth.ssh: 10 from auth.log (9 failed + 1 accepted), more from secure"},
+  "facts_linux_passwd": {"op": "exact", "value": 5, "desc": "/etc/passwd rows incl. extra uid=0 toor"},
+  "facts_autoruns": {"op": "exact", "value": 902, "desc": "autorunsc CSV rows == python-csv oracle (1:1)"},
+  "findings_coreupdate_dc01": {"op": "gte", "value": 1, "desc": "coreupdate stager finding attributed to CITADEL-DC01"},
+  "findings_mem_injected_vad": {"op": "gte", "value": 1, "desc": "corr.mem_injected_vad (pid 1292/3472/3724 on DC01 memory)"},
+  "findings_linux": {"op": "gte", "value": 1, "desc": "linux bruteforce / extra uid=0 findings on LINUX-BOX"},
+  "findings_desktop": {"op": "gte", "value": 1, "desc": "at least one finding attributed to DESKTOP-SDN1RPT"},
+  "findings_sigma": {"op": "gte", "value": 1, "desc": "sigma rules fired on the combined case"},
+  "findings_autoruns": {"op": "exact", "value": 1, "desc": "corr.autoruns_suspicious for ad_driver.sys in appdata\\local\\temp"},
+  "vectors": {"op": "gte", "value": 1, "desc": "detection vectors built over the multi-host graph"},
+  "report_html_ok": {"op": "exact", "value": 1, "desc": "report.html exists and contains Timeline + Findings"},
+  "graph_nodes": {"op": "gte", "value": 1, "desc": "graph.json valid with entity nodes"}
+ }
+}

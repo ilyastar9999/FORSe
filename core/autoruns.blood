@@ -1,0 +1,273 @@
+/// Sysinternals Autorunsc CSV parser (`autorunsc.exe -c *` output: UTF-16LE
+/// with BOM, comma-separated with quoted fields). Produces one
+/// `win.autoruns.entry` fact per data row.
+namespace forse.core
+
+pub const AUTORUNS_PLUGIN: str = "win.autoruns@0.1.0"
+
+pub struct AutorunsEntry {
+    pub location: str
+    pub entry: str
+    pub category: str
+    pub image_path: str
+    pub autostart_location: str
+    pub hash: str
+}
+
+/// Decode a UTF-16LE buffer (optional FF FE BOM) into a UTF-8 str.
+/// Buffers without the BOM and without zero high bytes are treated as
+/// plain ASCII/UTF-8 text.
+pub fn autoruns_decode_text(d: [u8]) -> str {
+    let utf16 = false
+    let start: u64 = 0u64
+    if d.len() >= 2u64 && d[0] == 0xffu8 && d[1] == 0xfeu8 {
+        utf16 = true
+        start = 2u64
+    } else if d.len() >= 2u64 && d[1] == 0u8 && d[0] != 0u8 {
+        // ASCII text encoded as UTF-16LE without a BOM: every odd byte is 0.
+        utf16 = true
+    }
+    let b = std.bytes.Bytes.new()
+    if !utf16 {
+        let i: u64 = 0u64
+        while i < d.len() {
+            b.push_byte(d[i])
+            i += 1u64
+        }
+        return b.to_str() ?? ""
+    }
+    let i = start
+    while i + 1u64 < d.len() {
+        let u = d[i].to_u64() | (d[i + 1u64].to_u64() << 8u64)
+        if u == 0u64 {
+            break
+        }
+        if u < 0x80u64 {
+            b.push_byte(u.to_u8())
+        } else if u < 0x800u64 {
+            b.push_byte(0xc0u8 | (u >> 6u64).to_u8())
+            b.push_byte(0x80u8 | (u & 0x3fu64).to_u8())
+        } else {
+            b.push_byte(0xe0u8 | (u >> 12u64).to_u8())
+            b.push_byte(0x80u8 | ((u >> 6u64) & 0x3fu64).to_u8())
+            b.push_byte(0x80u8 | (u & 0x3fu64).to_u8())
+        }
+        i += 2u64
+    }
+    b.to_str() ?? ""
+}
+
+/// RFC-4180-ish CSV split honoring double-quoted fields ("" escape, embedded
+/// commas/newlines). CRLF and LF both end a row. Trailing empty rows skipped.
+pub fn autoruns_csv_rows(text: str) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = Vec.new()
+    let cur: Vec<str> = Vec.new()
+    let field = std.bytes.Bytes.new()
+    let in_q = false
+    let i: u64 = 0u64
+    let n = text.len()
+    while i < n {
+        let c = text.byte(i)
+        if in_q {
+            if c == '"' {
+                if i + 1u64 < n && text.byte(i + 1u64) == '"' {
+                    field.push_byte('"')
+                    i += 2u64
+                } else {
+                    in_q = false
+                    i += 1u64
+                }
+            } else {
+                field.push_byte(c)
+                i += 1u64
+            }
+        } else {
+            if c == '"' {
+                in_q = true
+                i += 1u64
+            } else if c == ',' {
+                let f = field.to_str() ?? ""
+                let _ = cur.push(f)
+                field = std.bytes.Bytes.new()
+                i += 1u64
+            } else if c == '\n' {
+                let f = field.to_str() ?? ""
+                let _ = cur.push(f)
+                let _ = rows.push(cur)
+                cur = Vec.new()
+                field = std.bytes.Bytes.new()
+                i += 1u64
+            } else if c == '\r' {
+                i += 1u64
+            } else {
+                field.push_byte(c)
+                i += 1u64
+            }
+        }
+    }
+    if field.len() > 0u64 || cur.len() > 0u64 {
+        let f = field.to_str() ?? ""
+        let _ = cur.push(f)
+        let _ = rows.push(cur)
+    }
+    rows
+}
+
+/// True when a decoded CSV looks like autorunsc output (header row contains
+/// the "Entry location" column).
+pub fn autoruns_is_autoruns_csv(rows: Vec<Vec<str>>) -> bool {
+    if rows.len() == 0u64 {
+        return false
+    }
+    let hdr = rows[0u64]
+    let i: u64 = 0u64
+    while i < hdr.len() {
+        let name = std.text.ascii_lower_str(hdr[i].trim().clone())
+        if name == "entry location" {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Column index of a (lowercased) header name; -1 when absent.
+priv fn autoruns_col(hdr: Vec<str>, name: str) -> i64 {
+    let i: u64 = 0u64
+    while i < hdr.len() {
+        if std.text.ascii_lower_str(hdr[i].trim().clone()) == name {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+priv fn autoruns_cell(row: Vec<str>, col: i64) -> str {
+    if col < 0i64 {
+        return "".clone()
+    }
+    let c = col.to_u64()
+    if c >= row.len() {
+        return "".clone()
+    }
+    row[c].trim().clone()
+}
+
+/// Parse autorunsc CSV rows into entries. Returns an empty Vec when the
+/// header does not match. Column mapping follows `autorunsc -c *`:
+/// Time, Entry Location, Entry, Enabled, Category, Profile, Description,
+/// Signer, Company, Image Path, Version, Launch String, MD5, ... The launch
+/// string doubles as the autostart command; MD5 is stored as the hash.
+pub fn autoruns_parse(rows: Vec<Vec<str>>) -> Vec<AutorunsEntry> {
+    let out: Vec<AutorunsEntry> = Vec.new()
+    if rows.len() < 2u64 {
+        return out
+    }
+    let hdr = rows[0u64]
+    let c_loc = autoruns_col(hdr, "entry location")
+    let c_entry = autoruns_col(hdr, "entry")
+    let c_cat = autoruns_col(hdr, "category")
+    let c_path = autoruns_col(hdr, "image path")
+    let c_launch = autoruns_col(hdr, "launch string")
+    let c_md5 = autoruns_col(hdr, "md5")
+    if c_loc < 0i64 {
+        return out
+    }
+    let i: u64 = 1u64
+    while i < rows.len() {
+        let row = rows[i]
+        // skip fully-empty rows
+        let mut_any = false
+        let j: u64 = 0u64
+        while j < row.len() {
+            if row[j].trim().len() > 0u64 {
+                mut_any = true
+            }
+            j += 1u64
+        }
+        if mut_any {
+            let _ = out.push(AutorunsEntry {
+                location: autoruns_cell(row, c_loc),
+                entry: autoruns_cell(row, c_entry),
+                category: autoruns_cell(row, c_cat),
+                image_path: autoruns_cell(row, c_path),
+                autostart_location: autoruns_cell(row, c_launch),
+                hash: autoruns_cell(row, c_md5),
+            })
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Ingest an autorunsc CSV buffer: one `win.autoruns.entry` fact per data row.
+/// Returns 0 when the buffer is not autorunsc CSV (caller keeps it as plain
+/// text evidence).
+pub fn ingest_autoruns_csv(
+    raw: [u8],
+    sha: str,
+    evidence_id: i64,
+    host: Option<str>,
+) -> u64 needs { sql.Db } fails { sql.Error } {
+    let text = autoruns_decode_text(raw)
+    let rows = autoruns_csv_rows(text)
+    if !autoruns_is_autoruns_csv(rows) {
+        return 0u64
+    }
+    let hostname = match host {
+        .Some(h) => h.trim().clone(),
+        .None => "unknown".clone(),
+    }
+    let entries = autoruns_parse(rows)
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        let attrs = "{\"host\":\"${jstr(hostname.clone())}\",\"location\":\"${jstr(e.location.clone())}\",\"entry\":\"${jstr(e.entry.clone())}\",\"category\":\"${jstr(e.category.clone())}\",\"image_path\":\"${jstr(e.image_path.clone())}\",\"autostart_location\":\"${jstr(e.autostart_location.clone())}\",\"hash\":\"${jstr(e.hash.clone())}\"}"
+        let loc = "autorunsc#${i}@${e.location}"
+        let key = fact_key(sha, loc, "win.autoruns.entry".clone(), AUTORUNS_PLUGIN)
+        if insert_fact(key, "win.autoruns.entry".clone(), evidence_id, loc, .None, "source", AUTORUNS_PLUGIN, attrs, 1.0f64)? {
+            n += 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+test "autoruns utf16 decode with and without bom" {
+    let t = autoruns_decode_text(b"\xff\xfeh\x00i\x00")
+    assert t == "hi"
+    assert autoruns_decode_text(b"plain text") == "plain text"
+    assert autoruns_decode_text(b"h\x00i\x00") == "hi"
+    assert autoruns_decode_text([]) == ""
+}
+
+test "autoruns csv parse synthetic fragment" {
+    let text = "Time,Entry Location,Entry,Enabled,Category,Profile,Description,Signer,Company,Image Path,Version,Launch String,MD5,SHA-1\n9/17/2020 10:56 AM,HKLM\\System\\CurrentControlSet\\Services,sus,enabled,\"Boot Execute\",System-wide,desc,\"(Verified) Microsoft\",Corp,\"c:\\users\\a\\appdata\\local\\temp\\1\\evil.sys\",1.0,\"cmd /c evil\",\"AA11\",BB\n9/18/2020 01:00 AM,\"HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\",\"clean\",enabled,Logon,User,,,,\"c:\\windows\\system32\\notepad.exe\",,,\n"
+    let rows = autoruns_csv_rows(text)
+    assert rows.len() == 3u64
+    assert autoruns_is_autoruns_csv(rows)
+    let es = autoruns_parse(rows)
+    assert es.len() == 2u64
+    assert es[0u64].entry == "sus"
+    assert es[0u64].image_path == "c:\\users\\a\\appdata\\local\\temp\\1\\evil.sys"
+    assert es[0u64].autostart_location == "cmd /c evil"
+    assert es[0u64].hash == "AA11"
+    assert es[0u64].location == "HKLM\\System\\CurrentControlSet\\Services"
+    assert es[1u64].location == "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+    assert es[1u64].image_path == "c:\\windows\\system32\\notepad.exe"
+}
+
+test "autoruns csv rejects other csv and ragged rows" {
+    let rows = autoruns_csv_rows("a,b,c\n1,2,3\n")
+    assert !autoruns_is_autoruns_csv(rows)
+    assert autoruns_parse(rows).len() == 0u64
+    // ragged data row (fewer columns than the header) parses the present cells
+    let text = "Entry Location,Entry,Image Path\nHKLM\\Run,x,\n"
+    let rows2 = autoruns_csv_rows(text)
+    let es = autoruns_parse(rows2)
+    assert es.len() == 1u64
+    assert es[0u64].entry == "x"
+    assert es[0u64].image_path == ""
+}

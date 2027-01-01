@@ -66,11 +66,34 @@ linux.passwd.entry = 4; bruteforce (medium) ≥ 1; extra_uid0 (high) = 1.
 `pcap.tls.client_hello` не выдаёт фактов (см. known issues), поэтому SNI-check
 пока зафиксирован как exact 0 с описанием.
 
-### dc-ntfs → snapshots/dcntfs.json
-`forse add` + `analyze` на `ntfs1-gen2.E01`. **Known limitation**: образ —
+### dc-ntfs → snapshots/dcntfs.json`forse add` + `analyze` на `ntfs1-gen2.E01`. **Known limitation**: образ —
 партиция-без-раздела (NTFS VBR прямо в LBA 0, MBR нет), а `image_partitions()`
 умеет только MBR/GPT → 0 вырезанных файлов, 0 фактов; coverage содержит
 `no readable NTFS volume`. Снапшот пинит текущее поведение как regression-барьер.
+
+## Снапшоты
+
+### kitchen-sink → snapshots/kitchen-sink.json
+Один кейс на **три хоста** со **всеми типами артефактов** и полным пайплайном:
+- `CITADEL-DC01` (Windows Server 2016): E01-диск (`E01-DC01/...CDrive.E01`, сегмент
+  E02 подхватывается автоматически), память `citadeldc01.mem` (`mem` + `mem-vad`),
+  `case001.pcap`, `autorunsc-citadel-dc01.csv` (Sysinternals Autorunsc, UTF-16
+  CSV — парсер `core/autoruns.blood`), `citadel-dco1-pagefile.sys` (регистрируется
+  как evidence, формат pe; парсинга pagefile нет — достаточно регистрации);
+- `DESKTOP-SDN1RPT` (Windows 10): E01-диск (+E02..E04 сегменты) и память
+  `DESKTOP-SDN1RPT.mem` (`mem` + `mem-vad`);
+- `LINUX-BOX`: ext4-образ, собирается на лету (`mkfs.ext4` + `debugfs`) —
+  `auth.log` (9 Failed password с 2 IP + 1 Accepted с нового IP), `secure`,
+  `messages`, `/etc/passwd` с лишним uid=0 (`toor`).
+
+Полный прогон: `add` всего, `mem`/`mem-vad` обеих памятей, `analyze`,
+`rules --dir rules` (sigma), `report -o` (HTML в кейсе), `timeline`, `graph json`.
+Проверяет: ≥6 разных форматов evidence; ровно 3 хоста в evidence; total facts
+≥ 150 000; evtx/usn/lnk/pcap/mem/linux/autoruns факты; находки **от всех трёх
+хостов** (coreupdate → CITADEL-DC01, mem_injected_vad, linux bruteforce/uid0 →
+LINUX-BOX, ≥1 находка DESKTOP-SDN1RPT); ≥1 sigma-находка;
+`corr.autoruns_suspicious` для `ad_driver.sys` из appdata\local\temp;
+vectors > 0; валидный graph.json с узлами; report.html содержит Timeline и Findings.
 
 ## Снапшоты
 

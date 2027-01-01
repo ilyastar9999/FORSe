@@ -135,6 +135,69 @@ def collect(scenario, case):
             "SELECT COUNT(*) FROM coverage WHERE status = 'error'").fetchone()[0]
         m["coverage_ntfs_ok"] = db.execute(
             "SELECT COUNT(*) FROM coverage WHERE status = 'ok' AND detail LIKE '%ntfs_volumes=1%'").fetchone()[0]
+    elif scenario == "kitchen-sink":
+        m["facts_total"] = db.execute("SELECT COUNT(*) FROM facts").fetchone()[0]
+        m["evidence_formats"] = db.execute(
+            "SELECT COUNT(DISTINCT format) FROM evidence").fetchone()[0]
+        m["evidence_hosts"] = db.execute(
+            "SELECT COUNT(DISTINCT host_hint) FROM evidence "
+            "WHERE host_hint IS NOT NULL AND host_hint != ''").fetchone()[0]
+        fk = facts_by_kind(db)
+        m["facts_evtx_4624"] = fk.get("win.evtx.4624", 0)
+        m["facts_usn"] = fk.get("win.usn.file", 0)
+        m["facts_lnk"] = fk.get("win.lnk.entry", 0)
+        m["facts_prefetch"] = fk.get("win.prefetch.run", 0)
+        m["facts_pcap_flow"] = fk.get("net.flow", 0)
+        m["facts_mem_pslist"] = fk.get("mem.win.pslist", 0)
+        m["facts_mem_netscan"] = fk.get("mem.win.netscan", 0)
+        m["facts_mem_vad"] = fk.get("mem.win.vad", 0)
+        m["facts_linux_ssh"] = fk.get("linux.auth.ssh", 0)
+        m["facts_linux_passwd"] = fk.get("linux.passwd.entry", 0)
+        m["facts_autoruns"] = fk.get("win.autoruns.entry", 0)
+        fl = findings_list(db)
+        # host attribution: findings reference fact ids -> facts carry host in attrs
+        fact_host = {}
+        for f in fl:
+            for fid in json.loads(f[3] or "[]"):
+                if fid not in fact_host:
+                    row = db.execute(
+                        "SELECT attrs FROM facts WHERE id = ?", (fid,)).fetchone()
+                    if row:
+                        try:
+                            fact_host[fid] = json.loads(row[0]).get("host", "")
+                        except (ValueError, TypeError):
+                            fact_host[fid] = ""
+        m["findings_total"] = len(fl)
+        m["findings_coreupdate_dc01"] = sum(
+            1 for f in fl
+            if "coreupdate" in (f[1] + " " + f[3]).lower()
+            and any(fact_host.get(i) == "CITADEL-DC01"
+                    for i in json.loads(f[3] or "[]")))
+        m["findings_mem_injected_vad"] = sum(1 for f in fl if f[2] == "corr.mem_injected_vad")
+        m["findings_linux"] = sum(
+            1 for f in fl if f[2] in ("corr.linux_ssh_bruteforce", "corr.linux_extra_uid0"))
+        m["findings_desktop"] = sum(
+            1 for f in fl
+            if any(fact_host.get(i) == "DESKTOP-SDN1RPT"
+                   for i in json.loads(f[3] or "[]")))
+        m["findings_sigma"] = sum(1 for f in fl if is_sigma(f[2]))
+        m["findings_autoruns"] = sum(1 for f in fl if f[2] == "corr.autoruns_suspicious")
+        m["vectors"] = db.execute("SELECT COUNT(*) FROM vectors").fetchone()[0]
+        # report + graph artifacts written next to the case db
+        m["report_html_ok"] = 0
+        try:
+            html = open(os.path.join(case, "report.html"), encoding="utf-8",
+                        errors="replace").read()
+            if "Timeline" in html and "Findings" in html:
+                m["report_html_ok"] = 1
+        except OSError:
+            pass
+        m["graph_nodes"] = 0
+        try:
+            g = json.load(open(os.path.join(case, "graph.json"), encoding="utf-8"))
+            m["graph_nodes"] = len(g.get("nodes", []))
+        except (OSError, ValueError):
+            pass
     else:
         raise SystemExit("unknown scenario: " + scenario)
     db.close()

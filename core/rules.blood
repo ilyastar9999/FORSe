@@ -823,7 +823,8 @@ pub fn run_rules() -> RuleStats needs { sql.Db } fails { sql.Error } {
     n += rule_linux_ssh_bruteforce()?
     n += rule_linux_extra_uid0()?
     n += rule_linux_auth_new_ip()?
-    RuleStats { findings: n, rules: 20u64 }
+    n += rule_autoruns_suspicious()?
+    RuleStats { findings: n, rules: 21u64 }
 }
 
 /// Executable downloads through the browser (Chrome/Edge History DB):
@@ -849,6 +850,28 @@ pub fn rule_browser_executable_download() -> u64 needs { sql.Db } fails { sql.Er
             n += 1u64
         }
         let _ = url
+    }
+    n
+}
+
+/// Autorunsc CSV: an autostart entry whose image lives in a user-writable /
+/// staging location (\temp\, \appdata\, \programdata\, \users\public\,
+/// \perflogs\). Persistence via Run keys / services (T1547 / T1060).
+pub fn rule_autoruns_suspicious() -> u64 needs { sql.Db } fails { sql.Error } {
+    let facts = sql"SELECT id, attrs, COALESCE(time_ns, 0) AS time_ns, '' AS channel FROM facts WHERE kind = 'win.autoruns.entry' ORDER BY id".query_as<UsnRFact>()?
+    let n: u64 = 0u64
+    for f in facts {
+        let path = std.text.ascii_lower_str(attr_field(f.attrs.clone(), "image_path".clone()) ?? "".clone())
+        let sus = path.contains("\\temp\\") || path.contains("\\appdata\\") || path.contains("\\programdata\\") || path.contains("\\users\\public\\") || path.contains("\\perflogs\\")
+        if !sus {
+            continue
+        }
+        let entry = attr_field(f.attrs.clone(), "entry".clone()) ?? "".clone()
+        let title = "suspicious autorun entry \"${entry}\" -> ${path}"
+        let fj = "[${f.id}]"
+        if finding_add("medium".clone(), title, "[\"T1547\",\"T1060\"]".clone(), "corr.autoruns_suspicious".clone(), fj, f.time_ns)? {
+            n += 1u64
+        }
     }
     n
 }

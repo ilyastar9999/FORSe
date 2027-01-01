@@ -114,15 +114,86 @@ scenario_dcntfs() {
     /tmp/forse analyze "$case" >>"$WORK/dc-ntfs.add.log" 2>&1
 }
 
-SCENARIOS=(szechuan-mem szechuan-e01 sigma-oracle linux-ext4 pcap-case001 dc-ntfs)
+SCENARIOS=(szechuan-mem szechuan-e01 sigma-oracle linux-ext4 pcap-case001 dc-ntfs kitchen-sink)
 declare -A RUN_FN=( [szechuan-mem]=scenario_mem [szechuan-e01]=scenario_e01 \
     [sigma-oracle]=scenario_sigma [linux-ext4]=scenario_linux \
-    [pcap-case001]=scenario_pcap [dc-ntfs]=scenario_dcntfs )
+    [pcap-case001]=scenario_pcap [dc-ntfs]=scenario_dcntfs \
+    [kitchen-sink]=scenario_kitchen_sink )
 declare -A SNAP=( [szechuan-mem]=mem.json [szechuan-e01]=e01.json \
     [sigma-oracle]=sigma.json [linux-ext4]=linux.json \
-    [pcap-case001]=pcap.json [dc-ntfs]=dcntfs.json )
+    [pcap-case001]=pcap.json [dc-ntfs]=dcntfs.json \
+    [kitchen-sink]=kitchen-sink.json )
 
-# ---- work phase (resume-aware) ----
+# ---------------------------------------------------------------- kitchen-sink
+# One case, three hosts (Windows Server 2016, Windows 10, Linux), all artifact
+# types: E01 disk images (+auto E02.. segments), two memory dumps (mem + VAD
+# walk), pcap, autorunsc CSV, pagefile, and an ext4 image built on the fly.
+scenario_kitchen_sink() {
+    local case="$WORK/kitchen-sink.forse"
+    local img="$WORK/kitchen-sink-linux.img"
+    local tmpd="$WORK/kitchen-sink-fs"
+    rm -rf "$tmpd"; mkdir -p "$tmpd/var/log" "$tmpd/etc"
+    cat > "$tmpd/var/log/auth.log" <<'EOF'
+Jan 10 03:11:22 lnxbox sshd[1234]: Failed password for root from 10.0.0.11 port 50022 ssh2
+Jan 10 03:11:25 lnxbox sshd[1234]: Failed password for root from 10.0.0.11 port 50023 ssh2
+Jan 10 03:11:28 lnxbox sshd[1235]: Failed password for root from 10.0.0.11 port 50024 ssh2
+Jan 10 03:11:31 lnxbox sshd[1235]: Failed password for admin from 10.0.0.11 port 50025 ssh2
+Jan 10 03:11:34 lnxbox sshd[1236]: Failed password for admin from 10.0.0.11 port 50026 ssh2
+Jan 10 03:11:37 lnxbox sshd[1236]: Failed password for admin from 10.0.0.12 port 50027 ssh2
+Jan 10 03:11:40 lnxbox sshd[1237]: Failed password for admin from 10.0.0.12 port 50028 ssh2
+Jan 10 03:11:43 lnxbox sshd[1237]: Failed password for admin from 10.0.0.12 port 50029 ssh2
+Jan 10 03:11:46 lnxbox sshd[1238]: Failed password for admin from 10.0.0.12 port 50030 ssh2
+Jan 10 03:12:02 lnxbox sshd[1239]: Accepted password for root from 10.0.0.99 port 50031 ssh2
+EOF
+    cat > "$tmpd/var/log/secure" <<'EOF'
+Jan 10 03:20:01 lnxbox sshd[1300]: Accepted publickey for deploy from 198.51.100.7 port 40100 ssh2: RSA SHA256:abc
+Jan 10 03:20:05 lnxbox sudo: deploy : TTY=pts/0 ; PWD=/home/deploy ; USER=root ; COMMAND=/bin/cat /etc/shadow
+EOF
+    cat > "$tmpd/var/log/messages" <<'EOF'
+Jan 10 04:00:00 lnxbox systemd: Started Session 1 of user root.
+Jan 10 04:00:01 lnxbox kernel: usb 1-1: new high-speed USB device number 2
+EOF
+    cat > "$tmpd/etc/passwd" <<'EOF'
+root:x:0:0:root:/root:/bin/bash
+daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin
+bin:x:2:2:bin:/bin:/usr/sbin/nologin
+deploy:x:1000:1000:deploy:/home/deploy:/bin/bash
+toor:x:0:0:backdoor root alias:/root:/bin/bash
+EOF
+    dd if=/dev/zero of="$img" bs=1M count=48 status=none
+    mkfs.ext4 -q -F "$img"
+    debugfs -w -f - "$img" >/dev/null 2>&1 <<EOF
+mkdir /var
+mkdir /var/log
+write $tmpd/var/log/auth.log /var/log/auth.log
+write $tmpd/var/log/secure /var/log/secure
+write $tmpd/var/log/messages /var/log/messages
+mkdir /etc
+write $tmpd/etc/passwd /etc/passwd
+EOF
+    /tmp/forse new "$case" >/dev/null
+    # host 1: CITADEL-DC01 (Windows Server 2016)
+    /tmp/forse add "$case" "$CORPUS/szechuan/unpacked/E01-DC01/20200918_0347_CDrive.E01" --host CITADEL-DC01 >"$WORK/kitchen-sink.add.log" 2>&1
+    /tmp/forse add "$case" "$CORPUS/szechuan/unpacked/case001.pcap" --host CITADEL-DC01 >>"$WORK/kitchen-sink.add.log" 2>&1
+    /tmp/forse add "$case" "$CORPUS/szechuan/unpacked/autorunsc-citadel-dc01.csv" --host CITADEL-DC01 >>"$WORK/kitchen-sink.add.log" 2>&1
+    /tmp/forse add "$case" "$CORPUS/szechuan/unpacked/citadel-dco1-pagefile.sys" --host CITADEL-DC01 >>"$WORK/kitchen-sink.add.log" 2>&1
+    # host 2: DESKTOP-SDN1RPT (Windows 10; E02..E04 are picked up as segments)
+    /tmp/forse add "$case" "$CORPUS/szechuan/unpacked/20200918_0417_DESKTOP-SDN1RPT.E01" --host DESKTOP-SDN1RPT >>"$WORK/kitchen-sink.add.log" 2>&1
+    # host 3: LINUX-BOX
+    /tmp/forse add "$case" "$img" --host LINUX-BOX >>"$WORK/kitchen-sink.add.log" 2>&1
+    # memory of both Windows hosts (pslist/netscan/cmdline + VAD walk)
+    /tmp/forse mem "$case" "$CORPUS/szechuan/unpacked/citadeldc01.mem" >"$WORK/kitchen-sink.mem.log" 2>&1
+    /tmp/forse mem-vad "$case" "$CORPUS/szechuan/unpacked/citadeldc01.mem" >>"$WORK/kitchen-sink.mem.log" 2>&1
+    /tmp/forse mem "$case" "$CORPUS/szechuan/unpacked/DESKTOP-SDN1RPT.mem" >>"$WORK/kitchen-sink.mem.log" 2>&1
+    /tmp/forse mem-vad "$case" "$CORPUS/szechuan/unpacked/DESKTOP-SDN1RPT.mem" >>"$WORK/kitchen-sink.mem.log" 2>&1
+    # full pipeline
+    /tmp/forse analyze "$case" >>"$WORK/kitchen-sink.mem.log" 2>&1
+    /tmp/forse rules "$case" --dir "$REPO/rules" >>"$WORK/kitchen-sink.mem.log" 2>&1
+    /tmp/forse report "$case" -o "$case/report.html" >>"$WORK/kitchen-sink.mem.log" 2>&1
+    /tmp/forse timeline "$case" --limit 40 >"$WORK/kitchen-sink.timeline.log" 2>&1
+    /tmp/forse graph "$case" --format json >"$case/graph.json" 2>/dev/null
+}
+# ---------------------------------------------------------------- work phase (resume-aware) ----
 for s in "${SCENARIOS[@]}"; do
     if done_p "$s"; then
         log "=== skip $s (done) ==="

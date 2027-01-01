@@ -229,6 +229,20 @@ priv fn cmd_add(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
                         "sqlite without urls/visits/downloads tables (left as evidence)",
                     )?
                 }
+            } else if det.format is forse.core.Format.Text {
+                // Sysinternals Autorunsc CSV (-c *): sniff the header; other
+                // text files stay as plain evidence.
+                let bytes = std.sys.Fs.read(f)?
+                let nf = forse.core.ingest_autoruns_csv(bytes.view_of(), sha, eid, host)?
+                if nf > 0u64 {
+                    let _ = forse.core.insert_coverage(
+                        eid,
+                        "win.autoruns@0.1.0",
+                        "ok",
+                        "entries=${nf}",
+                    )?
+                    say("autoruns: entries ${nf}")
+                }
             }
             let short = sha[0u64..12u64].clone()
             say("added  ${size}  ${det.format.as_str()}  by ${det.how}  ${short}  ${f}")
@@ -397,6 +411,8 @@ priv fn cmd_analyze(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     say("analyze: browser facts ${sb.facts_scanned}, new entities ${sb.entities}, new edges ${sb.edges}")
     let sl = forse.core.analyze_linux()?
     say("analyze: linux facts ${sl.facts_scanned}, new entities ${sl.entities}, new edges ${sl.edges}")
+    let sa2 = forse.core.analyze_autoruns()?
+    say("analyze: autoruns facts ${sa2.facts_scanned}, new entities ${sa2.entities}, new edges ${sa2.edges}")
     let rs = forse.core.run_rules()?
     say("rules: ${rs.rules} rules, new findings ${rs.findings}")
     let nv = forse.core.build_vectors()?

@@ -580,6 +580,28 @@ pub fn analyze_reg_artifacts() -> NormStats needs { sql.Db } fails { sql.Error }
     NormStats { entities: n_ent, edges: n_edge, facts_scanned: n_facts }
 }
 
+/// Normalize autorunsc CSV facts: one File entity per Image Path + an
+/// `autorun_on` edge to the host.
+pub fn analyze_autoruns() -> NormStats needs { sql.Db } fails { sql.Error } {
+    let n_ent: u64 = 0u64
+    let n_edge: u64 = 0u64
+    let n_facts: u64 = 0u64
+    let facts = sql"SELECT id, attrs, COALESCE(time_ns, 0) AS time_ns FROM facts WHERE kind = 'win.autoruns.entry' ORDER BY id".query_as<RegFact>()?
+    for f in facts {
+        n_facts += 1u64
+        let hostname = attr_field(f.attrs.clone(), "host".clone()) ?? "unknown".clone()
+        let path = attr_field(f.attrs.clone(), "image_path".clone()) ?? "".clone()
+        if !path.is_empty() {
+            let (host_id, hnew) = entity_upsert("Host", key_host(hostname.clone()), .None, hostname.clone())?
+            if hnew { n_ent += 1u64 }
+            let (file_id, fnew) = entity_upsert("File", key_path(hostname.clone(), path.clone()), .Some(host_id), leaf(path.clone()))?
+            if fnew { n_ent += 1u64 }
+            if edge_insert(file_id, host_id, "autorun_on", f.id, "norm.autoruns.entry", 1.0f64, false, f.time_ns)? { n_edge += 1u64 }
+        }
+    }
+    NormStats { entities: n_ent, edges: n_edge, facts_scanned: n_facts }
+}
+
 @derive(sql.Row)
 priv struct UsnFact {
     id: i64
