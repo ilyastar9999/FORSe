@@ -188,3 +188,19 @@ StringData (NAME/RELATIVE_PATH/WORKING_DIR/COMMAND_LINE_ARGUMENTS/ICON_LOCATION,
 IsUnicode), ExtraData scan (TrackerData MachineID). Fact `win.lnk.entry`
 (target_path, args, relative_path, working_dir, icon, machine_id, times, file_size).
 Detect: `.lnk` -> ShellLink. Unit-tested on a synthetic byte-exact .lnk.
+
+## Netscan IPs, browser history, registry executed-programs (done)
+
+- `mem.win.netscan` now carries IPv4 addresses: TCP/UDP endpoints per verified
+  14393 layout (obj = tag+12, big-endian ports, State +0x6C enum; owner EPROCESS
+  validated -> stale pool copies dropped; AF_INET filter so v6 fe80:: sockets are
+  not misread as 254.x; address chain ptr->"Ipla"->pData->in_addr through page
+  tables). Cross-checked with volatility3: ESTABLISHED 10.42.85.10:62613 ->
+  203.78.103.109:443 (coreupdater.exe), DNS/KDC/netlogon listeners. Dedup:
+  13137 raw scans -> 2544 unique endpoints.
+- SQLite reader (`core/sqlite.blood`) + browser history parser (`core/browser.blood`):
+  Chrome/Edge urls/visits/downloads -> `browser.url.visit` / `browser.download`;
+  rule `corr.browser_executable_download` (T1105).
+- Registry executed-programs: Shimcache (Win10 "10ts" variant + big-data `db`
+  reassembly), UserAssist, Amcache -> File entities + executed_on/ran_on;
+  rule `corr.shimcache_suspicious` (T1036). 17 rules total.
