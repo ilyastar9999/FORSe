@@ -1,0 +1,20 @@
+{
+  "checks": {
+    "facts_dns": {
+      "desc": "net.dns facts",
+      "op": "gte",
+      "value": 300
+    },
+    "facts_flow": {
+      "desc": "net.flow facts (case001.pcap, 197MB)",
+      "op": "gte",
+      "value": 15000
+    },
+    "facts_tls_hello": {
+      "desc": "KNOWN PARSER LIMITATION: no pcap.tls.client_hello facts produced for this capture (README); SNI check impossible until fixed",
+      "op": "exact",
+      "value": 0
+    }
+  },
+  "scenario": "pcap-case001"
+}

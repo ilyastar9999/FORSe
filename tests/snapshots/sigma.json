@@ -1,0 +1,35 @@
+{
+  "checks": {
+    "facts_evtx_1102": {
+      "desc": "Security log cleared events present",
+      "op": "gte",
+      "value": 1
+    },
+    "facts_evtx_4624": {
+      "desc": "logon events",
+      "op": "gte",
+      "value": 1
+    },
+    "facts_evtx_4732": {
+      "desc": "member added to security group",
+      "op": "gte",
+      "value": 1
+    },
+    "facts_total": {
+      "desc": "evtx facts from the 7 ATT&CK sample files",
+      "op": "exact",
+      "value": 155
+    },
+    "findings_corr": {
+      "desc": "corr.log_cleared(1) + corr.local_admin_add(2)",
+      "op": "exact",
+      "value": 3
+    },
+    "findings_sigma": {
+      "desc": "sigma_clear_security_log + sigma_new_local_admin + sigma_rdp_login",
+      "op": "exact",
+      "value": 3
+    }
+  },
+  "scenario": "sigma-oracle"
+}

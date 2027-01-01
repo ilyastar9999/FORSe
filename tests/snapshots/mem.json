@@ -1,0 +1,54 @@
+{
+  "checks": {
+    "c2_coreupdate_flow": {
+      "desc": "ESTABLISHED 10.42.85.10:62613 -> 203.78.103.109:443 (coreupdater C2)",
+      "op": "gte",
+      "value": 1
+    },
+    "dns_loopback_53": {
+      "desc": "UDP listener 127.0.0.1:53 in netscan",
+      "op": "gte",
+      "value": 1
+    },
+    "facts_cmdline": {
+      "desc": "mem.win.cmdline facts present",
+      "op": "gte",
+      "value": 1
+    },
+    "facts_netscan": {
+      "desc": "mem.win.netscan facts (deduped, IPv4 only)",
+      "op": "exact",
+      "value": 2544
+    },
+    "facts_vad": {
+      "desc": "mem.win.vad facts",
+      "op": "exact",
+      "value": 5103
+    },
+    "findings_mem_injected_vad": {
+      "desc": "corr.mem_injected_vad findings",
+      "op": "exact",
+      "value": 3
+    },
+    "injected_pids": {
+      "desc": "pids with RWX-VAD findings",
+      "op": "exact",
+      "value": [
+        1292,
+        3472,
+        3724
+      ]
+    },
+    "malfind_candidates": {
+      "desc": "private PAGE_EXECUTE_READWRITE VADs with commit>0",
+      "op": "gte",
+      "value": 12
+    },
+    "procs": {
+      "desc": "processes from mem.win.pslist (citadeldc01.mem, 2GB)",
+      "op": "exact",
+      "value": 41
+    }
+  },
+  "scenario": "szechuan-mem"
+}

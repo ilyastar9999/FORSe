@@ -1,0 +1,25 @@
+{
+  "checks": {
+    "facts_passwd": {
+      "desc": "linux.passwd.entry from /etc/passwd",
+      "op": "exact",
+      "value": 4
+    },
+    "facts_ssh": {
+      "desc": "linux.auth.ssh: 5 Failed + 1 Accepted from auth.log",
+      "op": "exact",
+      "value": 6
+    },
+    "findings_bruteforce_medium": {
+      "desc": "corr.linux_ssh_bruteforce (medium)",
+      "op": "gte",
+      "value": 1
+    },
+    "findings_extra_uid0_high": {
+      "desc": "corr.linux_extra_uid0 (high) for 'toor'",
+      "op": "exact",
+      "value": 1
+    }
+  },
+  "scenario": "linux-ext4"
+}

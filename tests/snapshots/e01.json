@@ -1,0 +1,48 @@
+{
+  "checks": {
+    "facts_evtx_4624": {
+      "desc": "Security 4624 logon facts",
+      "op": "approx_pct",
+      "pct": 5,
+      "value": 2540
+    },
+    "facts_lnk": {
+      "desc": "win.lnk.entry facts from Recent/Start Menu",
+      "op": "gte",
+      "value": 20
+    },
+    "facts_reg_service": {
+      "desc": "SYSTEM hive services (parsed before the shimcache trap)",
+      "op": "exact",
+      "value": 398
+    },
+    "facts_shimcache": {
+      "desc": "SYSTEM hive Shimcache facts (Win10 '10ts' variant); filetime trap fixed",
+      "op": "exact",
+      "value": 140
+    },
+    "facts_total": {
+      "desc": "total facts of the full E01 pipeline",
+      "op": "approx_pct",
+      "pct": 5,
+      "value": 97887
+    },
+    "facts_usn": {
+      "desc": "win.usn.file facts ($UsnJrnl records)",
+      "op": "approx_pct",
+      "pct": 1,
+      "value": 11564
+    },
+    "findings_reg_run_key_coreupdate": {
+      "desc": "SOFTWARE hive Run-key 'coreupdate' (Cobalt Strike stager) finding",
+      "op": "gte",
+      "value": 1
+    },
+    "findings_usn_service_link_coreupdater": {
+      "desc": "corr.usn_service_link finding naming coreupdater.exe",
+      "op": "exact",
+      "value": 1
+    }
+  },
+  "scenario": "szechuan-e01"
+}

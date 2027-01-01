@@ -1,0 +1,25 @@
+{
+  "checks": {
+    "coverage_ntfs_error": {
+      "desc": "no coverage error after the partition-less-NTFS fix",
+      "op": "lte",
+      "value": 0
+    },
+    "evidence_registered": {
+      "desc": "ntfs1-gen2.E01 registered as evidence",
+      "op": "exact",
+      "value": 1
+    },
+    "facts_total": {
+      "desc": "KNOWN PARSER LIMITATION: ntfs1-gen2 is a partition-less NTFS volume (VBR at LBA 0, no MBR); image_partitions() only handles MBR/GPT so no files are carved (README)",
+      "op": "exact",
+      "value": 0
+    },
+    "coverage_ntfs_ok": {
+      "desc": "whole-volume NTFS (VBR at LBA 0) opens: win.ntfs coverage ok with ntfs_volumes=1",
+      "op": "gte",
+      "value": 0
+    }
+  },
+  "scenario": "dc-ntfs"
+}

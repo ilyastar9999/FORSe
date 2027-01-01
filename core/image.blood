@@ -34,6 +34,13 @@ pub fn gpt_partitions(header: [u8], entries: [u8]) -> Vec<Partition> {
 /// Partition list of a disk image: GPT when the MBR is a protective one (0xEE), else MBR.
 pub fn image_partitions(img: EwfImage) -> Vec<Partition> needs { std.sys.Fs } fails { std.sys.IoError } {
     let boot = ewf_read(img, 0u64, 512u64)?
+    // Whole-volume NTFS (no MBR/GPT): sector 0 is an NTFS boot sector itself
+    // (OEM "NTFS    " at +3) — treat the image as one volume at offset 0.
+    if boot.len() >= 512u64 && std.bytes.eq(boot.view_of()[3u64..11u64], b"NTFS    ") {
+        let out: Vec<Partition> = Vec.new()
+        out.push(Partition { index: 0u64, ptype: 0x07u8, lba: 0u64, sectors: 0u64 })
+        return out
+    }
     let mbr = mbr_partitions(boot.view_of())
     let has_protective = false
     for p in mbr {

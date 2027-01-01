@@ -486,17 +486,26 @@ pub fn ntfs_scan(img: EwfImage, vol: NtfsVol) -> Vec<NtfsRec> needs { std.sys.Fs
         .None => return out,
     }
     let per_cluster = vol.cluster / vol.rec_size
+    // Small-cluster volumes (e.g. 512 B sectors, 1 sector/cluster, 1 KiB MFT
+    // records): records span clusters — read the MFT in byte chunks instead.
+    let per_cluster = if per_cluster == 0u64 { 1u64 } else { per_cluster }
     if per_cluster == 0u64 {
         return out
     }
-    let step_clusters: u64 = 32u64 // 128 KiB per read (chunk aligned for 4 KiB clusters)
+    // bytes to read per step: multiples of rec_size (>= one cluster, ~128 KiB)
+    let step_bytes: u64 = if vol.cluster * 32u64 > vol.rec_size * 256u64 {
+        (vol.rec_size * 256u64 / vol.rec_size) * vol.rec_size
+    } else {
+        ((vol.cluster * 32u64) / vol.rec_size) * vol.rec_size
+    }
     let rec_no: u64 = 0u64
     for run in r0.runs {
         let done: u64 = 0u64
-        while done < run.len {
-            let take = if run.len - done < step_clusters { run.len - done } else { step_clusters }
-            let off = vol.part_off + (run.lcn + done) * vol.cluster
-            let bytes = ewf_read(img, off, take * vol.cluster)?
+        let run_bytes = run.len * vol.cluster
+        while done < run_bytes {
+            let take = if run_bytes - done < step_bytes { run_bytes - done } else { step_bytes }
+            let off = vol.part_off + (run.lcn * vol.cluster) + done
+            let bytes = ewf_read(img, off, take)?
             let bd: [u8] = bytes.view_of()
             let nrecs = bytes.len() / vol.rec_size
             let i: u64 = 0u64

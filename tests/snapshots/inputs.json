@@ -1,0 +1,13 @@
+{
+  "description": "EVTX-ATTACK-SAMPLES files used by the sigma-oracle scenario (paths relative to $FORSE_CORPUS/data/git/EVTX-ATTACK-SAMPLES)",
+  "source": "https://github.com/sbousseaden/EVTX-ATTACK-SAMPLES (public ATT&CK evtx corpus)",
+  "files": [
+    "Discovery/discovery_bloodhound.evtx",
+    "Persistence/Network_Service_Guest_added_to_admins_4732.evtx",
+    "Defense Evasion/DE_1102_security_log_cleared.evtx",
+    "Lateral Movement/LM_4624_mimikatz_sekurlsa_pth_source_machine.evtx",
+    "Privilege Escalation/4624 LT3 AnonymousLogon Localhost - JuicyPotato.evtx",
+    "Credential Access/CA_4624_4625_LogonType2_LogonProc_chrome.evtx",
+    "Command and Control/DE_RDP_Tunneling_4624.evtx"
+  ]
+}

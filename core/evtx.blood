@@ -905,10 +905,17 @@ pub fn evtx_chunk_records(chunk: [u8]) -> Vec<EvtxRecord> {
 
 /// Convert a FILETIME (100 ns since 1601) to Unix nanoseconds (0 if not plausible).
 pub fn filetime_to_unix_ns(ft: u64) -> i64 {
-    if ft < 116444736000000000u64 {
+    // Plausibility window 1970-01-01 .. 2100-01-01 in FILETIME; anything outside
+    // (garbage from pool/cache structures) becomes 0 instead of trapping on
+    // u64 overflow in the multiplication below.
+    if ft < 116444736000000000u64 || ft > 410244480000000000u64 {
         return 0i64
     }
-    ((ft - 116444736000000000u64) * 100u64).to_i64()
+    let ns = (ft - 116444736000000000u64) * 100u64
+    if ns > 4102444800000000000u64 {
+        return 0i64
+    }
+    ns.to_i64()
 }
 
 priv fn atoi_n(s: str, p: u64, n: u64) -> u64 {
