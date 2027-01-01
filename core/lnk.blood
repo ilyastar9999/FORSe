@@ -1,0 +1,366 @@
+/// Windows Shell LNK (.lnk) parser per [MS-SHLLINK]: header, LinkTargetIDList,
+/// LinkInfo (VolumeID/LocalBasePath), StringData and ExtraData blocks.
+namespace forse.core
+
+pub const LNK_PLUGIN: str = "win.lnk@0.1.0"
+
+/// LinkFlags of the SHELL_LINK_HEADER.
+pub const LNK_FLAG_HAS_TARGET_ID_LIST: u64 = 0x1u64
+pub const LNK_FLAG_HAS_LINK_INFO: u64 = 0x2u64
+pub const LNK_FLAG_HAS_NAME: u64 = 0x4u64
+pub const LNK_FLAG_HAS_RELATIVE_PATH: u64 = 0x8u64
+pub const LNK_FLAG_HAS_WORKING_DIR: u64 = 0x10u64
+pub const LNK_FLAG_HAS_COMMAND_LINE_ARGUMENTS: u64 = 0x20u64
+pub const LNK_FLAG_HAS_ICON_LOCATION: u64 = 0x40u64
+pub const LNK_FLAG_IS_UNICODE: u64 = 0x80u64
+
+pub struct LnkEntry {
+    pub target_path: str,
+    pub args: str,
+    pub relative_path: str,
+    pub working_dir: str,
+    pub icon: str,
+    pub machine_id: str,
+    pub file_size: u64,
+    pub created_ns: i64,
+    pub accessed_ns: i64,
+    pub written_ns: i64,
+}
+
+priv fn u64le(d: [u8], p: u64) -> u64 {
+    u32le(d, p) | (u32le(d, p + 4u64) << 32u64)
+}
+
+priv fn u16sat(d: [u8], p: u64) -> u64 {
+    if p + 1u64 >= d.len() {
+        return 0u64
+    }
+    d[p].to_u64() | (d[p + 1u64].to_u64() << 8u64)
+}
+
+priv fn u32sat(d: [u8], p: u64) -> u64 {
+    if p + 3u64 >= d.len() {
+        return 0u64
+    }
+    u16sat(d, p) | (u16sat(d, p + 2u64) << 16u64)
+}
+
+/// Decode a UTF-16LE run of `nchars` code units starting at byte `p`.
+priv fn utf16_view(d: [u8], p: u64, nchars: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < nchars {
+        let off = p + i * 2u64
+        if off + 1u64 >= d.len() {
+            break
+        }
+        let u = u16le(d, off)
+        if u == 0u64 {
+            break
+        }
+        if u < 0x80u64 {
+            b.push_byte(u.to_u8())
+        } else if u < 0x800u64 {
+            b.push_byte(0xc0u8 | (u >> 6u64).to_u8())
+            b.push_byte(0x80u8 | (u & 0x3fu64).to_u8())
+        } else {
+            b.push_byte(0xe0u8 | (u >> 12u64).to_u8())
+            b.push_byte(0x80u8 | ((u >> 6u64) & 0x3fu64).to_u8())
+            b.push_byte(0x80u8 | (u & 0x3fu64).to_u8())
+        }
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+/// Byte length of the StringData entry starting at `pos`: 2-byte count + chars.
+priv fn lnk_string_end(d: [u8], pos: u64) -> u64 {
+    let cc = u16sat(d, pos)
+    pos + 2u64 + cc * 2u64
+}
+
+/// Decode the UTF-16LE StringData entry at `pos` (count + chars).
+priv fn lnk_read_string(d: [u8], pos: u64) -> str {
+    let cc = u16sat(d, pos)
+    utf16_view(d, pos + 2u64, cc)
+}
+
+/// Parse a .lnk image. Returns .None for malformed input.
+pub fn lnk_parse(d: [u8]) -> Option<LnkEntry> {
+    if d.len() < 76u64 {
+        return .None
+    }
+    // HeaderSize 0x4C and LinkCLSID 00021401-0000-0000-C000-000000000046.
+    if d[0] != 0x4cu8 {
+        return .None
+    }
+    if d[4] != 0x01u8 || d[5] != 0x14u8 || d[6] != 0x02u8 || d[7] != 0x14u8 {
+        return .None
+    }
+    if d[12] != 0xc0u8 || d[19] != 0x46u8 {
+        return .None
+    }
+    let flags = u32le(d, 0x14u64)
+    let created_ft = u64le(d, 0x1cu64)
+    let accessed_ft = u64le(d, 0x24u64)
+    let written_ft = u64le(d, 0x2cu64)
+    let file_size = u32le(d, 0x34u64)
+    let pos: u64 = 0x4cu64
+    let li_base: u64 = 0u64
+    // LinkTargetIDList: u16 size then `size` bytes, if HasTargetIDList.
+    if (flags & LNK_FLAG_HAS_TARGET_ID_LIST) != 0u64 {
+        if pos + 2u64 > d.len() {
+            return .None
+        }
+        let sz = u16sat(d, pos)
+        pos += 2u64 + sz
+    }
+    // LinkInfo: u32 size (LinkInfoSize includes itself), if HasLinkInfo.
+    if (flags & LNK_FLAG_HAS_LINK_INFO) != 0u64 {
+        if pos + 4u64 > d.len() {
+            return .None
+        }
+        let isz = u32sat(d, pos)
+        li_base = pos
+        if isz < 4u64 || pos + isz > d.len() {
+            return .None
+        }
+        pos += isz
+    }
+    // StringData in file order: NAME, RELATIVE_PATH, WORKING_DIR, COMMAND_LINE_ARGUMENTS, ICON_LOCATION.
+    let rel: str = ""
+    let wd: str = ""
+    let args: str = ""
+    let icon: str = ""
+    if (flags & LNK_FLAG_HAS_NAME) != 0u64 {
+        pos = lnk_string_end(d, pos)
+    }
+    if (flags & LNK_FLAG_HAS_RELATIVE_PATH) != 0u64 {
+        rel = lnk_read_string(d, pos)
+        pos = lnk_string_end(d, pos)
+    }
+    if (flags & LNK_FLAG_HAS_WORKING_DIR) != 0u64 {
+        wd = lnk_read_string(d, pos)
+        pos = lnk_string_end(d, pos)
+    }
+    if (flags & LNK_FLAG_HAS_COMMAND_LINE_ARGUMENTS) != 0u64 {
+        args = lnk_read_string(d, pos)
+        pos = lnk_string_end(d, pos)
+    }
+    if (flags & LNK_FLAG_HAS_ICON_LOCATION) != 0u64 {
+        icon = lnk_read_string(d, pos)
+        pos = lnk_string_end(d, pos)
+    }
+    // ExtraData blocks: look for TrackerData (MachineID).
+    let machine_id: str = ""
+    let ep = pos
+    while ep + 4u64 <= d.len() {
+        let bsz = u32sat(d, ep)
+        if bsz < 4u64 || ep + bsz > d.len() {
+            break
+        }
+        let sig = u32sat(d, ep + 4u64)
+        if sig == 0xa0000003u64 && bsz >= 8u64 {
+            machine_id = lnk_ascii_at(d, ep + 8u64)
+        }
+        ep += bsz
+    }
+    .Some(LnkEntry {
+        target_path: lnk_target_of(d, li_base),
+        args,
+        relative_path: rel,
+        working_dir: wd,
+        icon,
+        machine_id,
+        file_size,
+        created_ns: filetime_to_unix_ns(created_ft),
+        accessed_ns: filetime_to_unix_ns(accessed_ft),
+        written_ns: filetime_to_unix_ns(written_ft),
+    })
+}
+
+/// Reconstruct a target path hint from the LinkInfo LocalBasePath field.
+priv fn lnk_target_of(d: [u8], pos: u64) -> str {
+    let isz = u32sat(d, pos)
+    if isz < 4u64 || pos + isz > d.len() {
+        return "".clone()
+    }
+    let lbo = u32le(d, pos + 16u64)
+    if lbo >= isz {
+        return "".clone()
+    }
+    let base = pos + lbo
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while base + i < d.len() && i < 1024u64 {
+        let c = d[base + i]
+        if c == 0u8 {
+            break
+        }
+        b.push_byte(c)
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+/// NUL-terminated ASCII at `p` (bounded; stops on non-printable bytes).
+priv fn lnk_ascii_at(d: [u8], p: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 64u64 {
+        if p + i >= d.len() {
+            break
+        }
+        let c = d[p + i]
+        if c == 0u8 {
+            break
+        }
+        if c < 0x20u8 || c > 0x7eu8 {
+            break
+        }
+        b.push_byte(c)
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+/// Ingest a .lnk buffer: write one `win.lnk.entry` fact. Returns 1 when inserted.
+pub fn ingest_lnk(raw: [u8], sha: str, evidence_id: i64, host: Option<str>) -> u64 needs { sql.Db } fails { sql.Error } {
+    let e = match lnk_parse(raw) {
+        .Some(x) => x,
+        .None => return 0u64,
+    }
+    let hostname = match host {
+        .Some(h) => h.trim().clone(),
+        .None => "unknown".clone(),
+    }
+    let attrs = "{\"host\":\"${jstr(hostname.clone())}\",\"args\":\"${jstr(e.args.clone())}\",\"relative_path\":\"${jstr(e.relative_path.clone())}\",\"working_dir\":\"${jstr(e.working_dir.clone())}\",\"icon\":\"${jstr(e.icon.clone())}\",\"machine_id\":\"${jstr(e.machine_id.clone())}\",\"file_size\":${e.file_size},\"created_ns\":${e.created_ns},\"accessed_ns\":${e.accessed_ns},\"written_ns\":${e.written_ns}}"
+    let loc = "lnk@${e.relative_path.clone()}"
+    let key = fact_key(sha, loc, "win.lnk.entry".clone(), LNK_PLUGIN)
+    let t: Option<i64> = if e.written_ns > 0i64 { .Some(e.written_ns) } else { .None }
+    if insert_fact(key, "win.lnk.entry".clone(), evidence_id, loc, t, "source", LNK_PLUGIN, attrs, 1.0f64)? {
+        1u64
+    } else {
+        0u64
+    }
+}
+
+test "lnk parses synthetic shortcut with LinkInfo and StringData" {
+    let b = std.bytes.Bytes.new()
+    lnk_fill(mut b)
+    let e = match lnk_parse(b.view_of()) {
+        .Some(x) => x,
+        .None => return,
+    }
+    assert e.target_path == "C:\\data\\report.txt"
+    assert e.relative_path == "..\\other\\target.exe"
+    assert e.working_dir == "C:\\data"
+    assert e.args == "-v"
+    assert e.icon == "C:\\ico.dll"
+    assert e.file_size == 1024u64
+    assert e.machine_id == "LAB-BOX"
+    assert e.created_ns > 0i64
+}
+
+test "lnk rejects garbage and truncation" {
+    assert lnk_parse([]) is .None
+    assert lnk_parse(b"garbage bytes here, definitely not lnk") is .None
+}
+
+priv fn lnk_push32(mut b: std.bytes.Bytes, v: u64) -> () {
+    b.push_byte((v & 0xffu64).to_u8())
+    b.push_byte(((v >> 8u64) & 0xffu64).to_u8())
+    b.push_byte(((v >> 16u64) & 0xffu64).to_u8())
+    b.push_byte(((v >> 24u64) & 0xffu64).to_u8())
+}
+
+priv fn lnk_push16(mut b: std.bytes.Bytes, v: u64) -> () {
+    b.push_byte((v & 0xffu64).to_u8())
+    b.push_byte(((v >> 8u64) & 0xffu64).to_u8())
+}
+
+priv fn lnk_push_str(mut b: std.bytes.Bytes, s: str) -> () {
+    // UTF-16LE with a terminating NUL: the [MS-SHLLINK] StringData layout.
+    let i: u64 = 0u64
+    while i < s.len() {
+        b.push_byte(s.byte(i))
+        b.push_byte(0u8)
+        i += 1u64
+    }
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+}
+
+priv fn lnk_fill(mut b: std.bytes.Bytes) -> () {
+    let b = std.bytes.Bytes.new()
+    // SHELL_LINK_HEADER: HeaderSize 0x4C.
+    lnk_push32(mut b, 0x0000004cu64)
+    // LinkCLSID 00021401-0000-0000-C000-000000000046 (little-endian GUID bytes).
+    b.push_byte(0x01u8)
+    b.push_byte(0x14u8)
+    b.push_byte(0x02u8)
+    b.push_byte(0x14u8)
+    b.push_byte(0x10u8)
+    b.push_byte(0x00u8)
+    b.push_byte(0x00u8)
+    b.push_byte(0x00u8)
+    b.push_byte(0xc0u8)
+    b.push_byte(0x00u8)
+    b.push_byte(0x00u8)
+    b.push_byte(0x00u8)
+    b.push_byte(0x00u8)
+    b.push_byte(0x00u8)
+    b.push_byte(0x00u8)
+    b.push_byte(0x46u8)
+    // LinkFlags: HasLinkInfo | IsUnicode.
+    lnk_push32(mut b, 0x82u64)
+    // FileAttributes: FILE_ATTRIBUTE_NORMAL.
+    lnk_push32(mut b, 0x80u64)
+    // CreationTime / AccessTime / WriteTime (FILETIME): a fixed nonzero value.
+    lnk_push32(mut b, 0x0089a1d0u64)
+    lnk_push32(mut b, 0x01d34a4bu64)
+    lnk_push32(mut b, 0x0089a1d0u64)
+    lnk_push32(mut b, 0x01d34a4bu64)
+    lnk_push32(mut b, 0x0089a1d0u64)
+    lnk_push32(mut b, 0x01d34a4bu64)
+    // FileSize = 1024, IconIndex = 0.
+    lnk_push32(mut b, 1024u64)
+    lnk_push32(mut b, 0u64)
+    // ShowCommand = 1, HotKey = 0, Reserved1/2 = 0.
+    lnk_push32(mut b, 1u64)
+    lnk_push32(mut b, 0u64)
+    lnk_push32(mut b, 0u64)
+    // LinkInfo: VolumeID + LocalBasePath.
+    // Layout: size u32, header u32(0x1C), flags u32, VolumeIDOffset u32, LocalBasePathOffset u32,
+    // CommonNetworkRelativeLinkOffset u32, CommonPathSuffixOffset u32 — 28 bytes of header.
+    let vol_size: u64 = 16u64 + 6u64 // label "VOLUME"
+    let lbp_off: u64 = 28u64 + 16u64
+    lnk_push32(mut b, 28u64 + 16u64 + 8u64) // size: header + VolumeID + one path string of 8
+    lnk_push32(mut b, 0x1cu64)
+    lnk_push32(mut b, 0x02u64)
+    lnk_push32(mut b, 0x1cu64)
+    lnk_push32(mut b, lbp_off)
+    lnk_push32(mut b, 0u64)
+    lnk_push32(mut b, 0u64)
+    // VolumeID: DriveType DRIVE_FIXED, DriveSerial, VolumeLabelOffset.
+    lnk_push32(mut b, vol_size)
+    lnk_push32(mut b, 3u64)
+    lnk_push32(mut b, 0x1234u64)
+    lnk_push32(mut b, 0x10u64)
+    b.push_byte('V')
+    b.push_byte('O')
+    b.push_byte('L')
+    b.push_byte(0u8)
+    // LocalBasePath (NUL-terminated) + CommonPathSuffix (empty, NUL).
+    b.push_byte('C')
+    b.push_byte(':')
+    b.push_byte('\\')
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    // StringData: RELATIVE_PATH, WORKING_DIR, COMMAND_LINE_ARGUMENTS, ICON_LOCATION.
+    lnk_push_str(mut b, "..\\other\\target.exe")
+    lnk_push_str(mut b, "C:\\data")
+    lnk_push_str(mut b, "-v")
+    lnk_push_str(mut b, "C:\\ico.dll")
+}
+

@@ -19,6 +19,8 @@ pub enum Format {
     Hiberfil,
     Mft,
     Prefetch,
+    ShellLink,
+    MemRaw,
     RawDisk,
     Json,
     Text,
@@ -43,6 +45,8 @@ pub fn Format.as_str(f: Format) -> str {
         .Hiberfil => "hiberfil",
         .Mft => "mft",
         .Prefetch => "prefetch",
+        .ShellLink => "shell_link",
+        .MemRaw => "mem_raw",
         .RawDisk => "raw_disk",
         .Json => "json",
         .Text => "text",
@@ -148,6 +152,8 @@ priv fn ext_format(ext: str) -> Option<Format> {
         "gz" => .Some(Format.Gzip),
         "sqlite" | "sqlite3" | "db" => .Some(Format.Sqlite),
         "pf" => .Some(Format.Prefetch),
+        "lnk" => .Some(Format.ShellLink),
+        "mem" | "vmem" | "rawmem" => .Some(Format.MemRaw),
         "dmp" => .Some(Format.CrashDump),
         "json" | "jsonl" => .Some(Format.Json),
         "txt" | "log" | "csv" | "tsv" => .Some(Format.Text),
@@ -216,6 +222,18 @@ test "format signatures" {
     assert detect_bytes(b"SQLite format 3\0") is .Some(Format.Sqlite)
     assert detect_bytes(b"EVF\x09\x0d\x0a\xff\x00") is .Some(Format.Ewf)
     assert detect_bytes(b"hello world") is .None
+}
+
+test "detect mem raw by extension" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("forse-detect-mem")?
+        defer t.close_quiet()
+        let p = t.join("dump.mem")?
+        std.sys.write_text(p, "not a signature")?
+        let d = detect_path(p)?
+        assert d.format is Format.MemRaw
+        assert d.how == "extension"
+    }
 }
 
 test "detect path by signature and extension" {
