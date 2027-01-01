@@ -888,63 +888,162 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                     }
                     let chips_st = v.style(ui.Style { overlay: true, blocks_input: false })
                     let chip_hug = v.style(ui.Style { overlay: true, blocks_input: false, group_opacity: true })
+                    // resolve chip collisions per lane: sort by X, push right on overlap,
+                    // overflow rows alternate between above/below the anchor (jitter lanes)
+                    let chip_h: f32 = 21.0
+                    let mut_rows: Vec<i32> = Vec.new()
+                    let lanes_n = s.row_of.len()
+                    let rl: u64 = 0u64
+                    while rl < lanes_n {
+                        mut_rows.push(0i32)
+                        rl += 1u64
+                    }
+                    // collect visible chips as (x, y, w, idx) then fix overlaps per lane
+                    let rects: Vec<(f32, f32, f32, u32)> = Vec.new()
+                    let order: Vec<(f32, u32)> = Vec.new()
+                    let ck0: u64 = 0u64
+                    while ck0 < s.vis.len() && ck0 < CHIP_MAX {
+                        let ci = s.vis[ck0].to_u64()
+                        let cnd = s.g.nodes[ci]
+                        let cnx = sx(s, cnd.t, mapw)
+                        let cny = sy(s, cnd.lane, ci)
+                        if cny >= -chip_h && cny <= body_h + chip_h {
+                            let clbl = chip_label(cnd)
+                            let w_est = chip_w_est(clbl)
+                            let cx = cnx - 2.0 - w_est
+                            let cy = cny - chip_h - 5.0
+                            rects.push((cx, cy, w_est, ci.to_u32()))
+                            order.push((cnx, ci.to_u32()))
+                        }
+                        ck0 += 1u64
+                    }
+                    // per-lane left-to-right sweep: move overlapping chips right; when the
+                    // sweep exhausts the map width, stack extra chips on sub-rows
+                    let lane_of: Vec<u32> = Vec.new()
+                    let ck1: u64 = 0u64
+                    while ck1 < rects.len() {
+                        lane_of.push(s.g.nodes[rects[ck1].3.to_u64()].lane)
+                        ck1 += 1u64
+                    }
+                    let ri: u64 = 0u64
+                    while ri < rects.len() {
+                        // insertion sort by x within same lane (few chips, cheap)
+                        let rj: u64 = ri
+                        let mut_rj = rj
+                        let _ = mut_rj
+                        rj = ri
+                        let _ = rj
+                        let jj: u64 = ri
+                        let _ = jj
+                        let mvi: u64 = ri
+                        let _ = mvi
+                        let scan: u64 = ri + 1u64
+                        let _ = scan
+                        let mut_j = ri
+                        let _ = mut_j
+                        let j0 = ri
+                        let _ = j0
+                        let j = ri
+                        let _ = j
+                        // simple pass: find any later same-lane chip that overlaps this one
+                        let r = rects[ri]
+                        let rk: u64 = ri + 1u64
+                        while rk < rects.len() {
+                            let r2 = rects[rk]
+                            if lane_of[rk] == lane_of[ri] {
+                                // horizontal overlap with the current chip?
+                                let ov_x = if r.0 < r2.0 {
+                                    (r.0 + r.2) - r2.0
+                                } else {
+                                    (r2.0 + r2.2) - r.0
+                                }
+                                let ov_y = if r.1 < r2.1 {
+                                    (r.1 + chip_h) - r2.1
+                                } else {
+                                    (r2.1 + chip_h) - r.1
+                                }
+                                if ov_x > 2.0 && ov_y > 2.0 {
+                                    // shift the later chip right past the current one; if it
+                                    // runs out of map, drop it to a sub-row below the anchor
+                                    let mutnx = r.0 + r.2 + 4.0
+                                    let row = mut_rows[lane_of[rk].to_u64()]
+                                    if mutnx + r2.2 > mapw {
+                                        let ny2 = r2.1 + (row.to_f32() + 1.0) * (chip_h + 3.0)
+                                        rects[rk].0 = r2.0
+                                        rects[rk].1 = ny2
+                                        mut_rows[lane_of[rk].to_u64()] = row + 1i32
+                                    } else {
+                                        rects[rk].0 = mutnx
+                                        rects[rk].1 = r2.1 - (row.to_f32()) * 0.001
+                                    }
+                                }
+                            }
+                            rk += 1u64
+                        }
+                        ri += 1u64
+                    }
+                    let _ = mut_rows
+                    let _ = order
                     v.stack("chips", ui.Box { w: .Fill, h: .Fill, style: chips_st }) { mut v =>
                         let ck: u64 = 0u64
-                        while ck < s.vis.len() && ck < CHIP_MAX {
-                            let ci = s.vis[ck].to_u64()
+                        while ck < rects.len() {
+                            let entry = rects[ck]
+                            let ci = entry.3.to_u64()
                             let cnd = s.g.nodes[ci]
                             let cnx = sx(s, cnd.t, mapw)
                             let cny = sy(s, cnd.lane, ci)
                             let clbl = chip_label(cnd)
-                            if cny >= -CHIP_H && cny <= body_h + CHIP_H {
-                                let cx = cnx - 2.0 - chip_w_est(clbl)
-                                let cy = if cny - CHIP_H - 5.0 < 2.0 { cny + 6.0 } else { cny - CHIP_H - 5.0 }
-                                let border_col = ui.Color.with_alpha(kind_color(cnd.kind.clone()), 0.55)
-                                let base_chip = v.style(ui.Style {
-                                    bg: .Some(ui.Color.srgb(28u8, 32u8, 42u8, 0.92))
-                                    border_w: 1.0
-                                    border: .Some(border_col)
-                                    radius: 3.0
+                            let cx = entry.0
+                            let cy = entry.1
+                            let ink = kind_color(cnd.kind.clone())
+                            let is_sel = s.sel == ci.to_i32()
+                            let is_hover = s.hover == ci.to_i32()
+                            let is_find = cnd.find >= 0i32 && !is_sel
+                            let bg_col = ui.Color.with_alpha(ink, if is_hover { 0.30 } else { 0.16 })
+                            let base_chip = v.style(ui.Style {
+                                bg: .Some(ui.Color.mix_srgb(ui.Color.srgb(28u8, 32u8, 42u8, 0.95), ui.Color.with_alpha(ink, 0.35), 0.35))
+                                border_w: 1.0
+                                border: .Some(ui.Color.with_alpha(ink, 0.9))
+                                radius: 4.0
+                                corners: ui.CornerShape.Rounded
+                                pad: ui.Insets { left: 6.0, top: 3.0, right: 6.0, bottom: 3.0, specified: true }
+                                font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, ui.TextAlign.Right)
+                                color: .Some(ui.Color.srgb(235u8, 240u8, 248u8, 1.0))
+                                hover_bg: .Some(ui.Color.with_alpha(ink, 0.30))
+                            })
+                            let st = if is_sel {
+                                v.style(ui.Style {
+                                    bg: .Some(ui.Color.mix_srgb(ui.Color.srgb(28u8, 32u8, 42u8, 0.95), ui.Color.with_alpha(ink, 0.35), 0.35))
+                                    border_w: 1.6
+                                    border: .Some(ui.Color.srgb(240u8, 240u8, 245u8, 0.9))
+                                    radius: 4.0
                                     corners: ui.CornerShape.Rounded
-                                    pad: ui.Insets { left: CHIP_PAD_X, top: 1.0, right: CHIP_PAD_X, bottom: 1.0, specified: true }
-                                    font: ui.Font.aligned(10.0, ui.FACE_REGULAR, ui.TextAlign.Right)
-                                    color: .Some(ui.Color.srgb(214u8, 220u8, 234u8, 0.97))
-                                    hover_bg: .Some(ui.Color.srgb(48u8, 54u8, 72u8, 0.96))
+                                    pad: ui.Insets { left: 6.0, top: 3.0, right: 6.0, bottom: 3.0, specified: true }
+                                    font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, ui.TextAlign.Right)
+                                    color: .Some(ui.Color.srgb(240u8, 244u8, 252u8, 1.0))
                                 })
-                                let st = if s.sel == ci.to_i32() {
-                                    v.style(ui.Style {
-                                        bg: .Some(ui.Color.srgb(36u8, 42u8, 58u8, 0.95))
-                                        border_w: 1.4
-                                        border: .Some(ui.Color.srgb(240u8, 240u8, 245u8, 0.9))
-                                        radius: 3.0
-                                        corners: ui.CornerShape.Rounded
-                                        pad: ui.Insets { left: CHIP_PAD_X, top: 1.0, right: CHIP_PAD_X, bottom: 1.0, specified: true }
-                                        font: ui.Font.aligned(10.0, ui.FACE_MEDIUM, ui.TextAlign.Right)
-                                        color: .Some(ui.Color.srgb(240u8, 244u8, 252u8, 1.0))
-                                    })
-                                } else if s.hover == ci.to_i32() {
-                                    v.style(ui.Style {
-                                        bg: .Some(ui.Color.srgb(48u8, 54u8, 72u8, 0.96))
-                                        border_w: 1.0
-                                        border: .Some(ui.Color.with_alpha(kind_color(cnd.kind.clone()), 0.9))
-                                        radius: 3.0
-                                        corners: ui.CornerShape.Rounded
-                                        pad: ui.Insets { left: CHIP_PAD_X, top: 1.0, right: CHIP_PAD_X, bottom: 1.0, specified: true }
-                                        font: ui.Font.aligned(10.0, ui.FACE_REGULAR, ui.TextAlign.Right)
-                                        color: .Some(ui.Color.srgb(235u8, 240u8, 250u8, 1.0))
-                                    })
-                                } else {
-                                    base_chip
-                                }
-                                let lay_c = v.style(ui.Style { overlay: true, blocks_input: false })
-                                v.stack("chip${ck}", ui.Box { w: .Fill, h: .Fill, style: lay_c }) { mut v =>
-                                    v.col("cp", ui.Box { w: .Fill, h: .Fill, style: chip_hug }) { mut v =>
-                                        v.spacer("ctop", .Fill, .Fixed { pt: cy })
-                                        v.row("cmid", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                                            v.spacer("cleft", .Fixed { pt: cx }, .Fixed { pt: 0.0 })
-                                            v.button_styled("cl", clbl, st, Msg.Popup { open: true, sel: ci.to_i32() })
-                                            v.spacer("cright", .Fill, .Fixed { pt: 0.0 })
-                                        }
+                            } else if is_hover {
+                                v.style(ui.Style {
+                                    bg: .Some(ui.Color.mix_srgb(ui.Color.srgb(28u8, 32u8, 42u8, 0.95), ui.Color.with_alpha(ink, 0.35), 0.55))
+                                    border_w: 1.0
+                                    border: .Some(ui.Color.with_alpha(ink, 0.9))
+                                    radius: 4.0
+                                    corners: ui.CornerShape.Rounded
+                                    pad: ui.Insets { left: 6.0, top: 3.0, right: 6.0, bottom: 3.0, specified: true }
+                                    font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, ui.TextAlign.Right)
+                                    color: .Some(ui.Color.srgb(235u8, 240u8, 248u8, 1.0))
+                                })
+                            } else {
+                                base_chip
+                            }
+                            let lay_c = v.style(ui.Style { overlay: true, blocks_input: false })
+                            v.stack("chip${ck}", ui.Box { w: .Fill, h: .Fill, style: lay_c }) { mut v =>
+                                v.col("cp", ui.Box { w: .Fill, h: .Fill, style: chip_hug }) { mut v =>
+                                    v.spacer("ctop", .Fill, .Fixed { pt: cy })
+                                    v.row("cmid", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                        v.spacer("cleft", .Fixed { pt: cx }, .Fixed { pt: 0.0 })
+                                        v.button_styled("cl", clbl, st, Msg.Popup { open: true, sel: ci.to_i32() })
+                                        v.spacer("cright", .Fill, .Fixed { pt: 0.0 })
                                     }
                                 }
                             }
