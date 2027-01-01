@@ -742,6 +742,41 @@ pub fn build_vectors() -> u64 needs { sql.Db } fails { sql.Error } {
     n
 }
 
+@derive(sql.Row)
+priv struct MemProcFact {
+    id: i64
+    attrs: str
+}
+
+/// Normalize memory scan facts: Process entities (pid-based) and Endpoint entities.
+pub fn analyze_mem() -> NormStats needs { sql.Db } fails { sql.Error } {
+    let n_ent: u64 = 0u64
+    let n_edge: u64 = 0u64
+    let n_facts: u64 = 0u64
+    let procs = sql"SELECT id, attrs FROM facts WHERE kind = 'mem.win.pslist' ORDER BY id".query_as<MemProcFact>()?
+    for f in procs {
+        n_facts += 1u64
+        let pid = attr_field(f.attrs.clone(), "pid".clone()) ?? "".clone()
+        let image = attr_field(f.attrs.clone(), "image".clone()) ?? "".clone()
+        let key = "proc:mem:${pid}"
+        let (pid_id, pnew) = entity_upsert("Process", key, .None, image.clone())?
+        if pnew { n_ent += 1u64 }
+        let _ = pid_id
+    }
+    let nets = sql"SELECT id, attrs FROM facts WHERE kind = 'mem.win.netscan' ORDER BY id".query_as<MemProcFact>()?
+    for f in nets {
+        n_facts += 1u64
+        let laddr = attr_field(f.attrs.clone(), "laddr".clone()) ?? "".clone()
+        let lport = attr_field(f.attrs.clone(), "lport".clone()) ?? "".clone()
+        if !laddr.is_empty() {
+            let (eid2, enew) = entity_upsert("Endpoint", key_ip_port(laddr.clone(), lport.clone()), .None, "${laddr}:${lport}")?
+            if enew { n_ent += 1u64 }
+            let _ = eid2
+        }
+    }
+    NormStats { entities: n_ent, edges: n_edge, facts_scanned: n_facts }
+}
+
 priv fn proc_rows_for_session(session_id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
     let out: Vec<i64> = Vec.new()
     let rows = sql"SELECT src FROM edges WHERE dst = ${session_id} AND relation = 'in_session'".query_as<IdRow>()?

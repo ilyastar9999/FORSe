@@ -3,7 +3,7 @@ namespace forse.cli
 
 pub const FORSE_VERSION: str = "0.1.0"
 
-const USAGE: str = "usage:\n  forse new <case-dir>\n  forse add <case-dir> <path>... [--host NAME]\n  forse analyze <case-dir>\n  forse status <case-dir>\n  forse facts <case-dir> [--kind KIND] [--limit N]\n  forse entities <case-dir> [--kind KIND] [--limit N]\n  forse edges <case-dir> [--limit N]\n  forse findings <case-dir> [--severity SEV] [--limit N]\n  forse timeline <case-dir> [--limit N] [--kind K] [--since ISO]\n  forse graph <case-dir> [--format json|dot]\n  forse vectors <case-dir> [--limit N]\n  forse report <case-dir> [-o out.html]\n  forse version"
+const USAGE: str = "usage:\n  forse new <case-dir>\n  forse add <case-dir> <path>... [--host NAME]\n  forse analyze <case-dir>\n  forse status <case-dir>\n  forse facts <case-dir> [--kind KIND] [--limit N]\n  forse entities <case-dir> [--kind KIND] [--limit N]\n  forse edges <case-dir> [--limit N]\n  forse findings <case-dir> [--severity SEV] [--limit N]\n  forse timeline <case-dir> [--limit N] [--kind K] [--since ISO]\n  forse graph <case-dir> [--format json|dot]\n  forse vectors <case-dir> [--limit N]\n  forse report <case-dir> [-o out.html]\n  forse mem <case-dir> <dump>\n  forse version"
 
 @derive(Copy, Eq, Show)
 pub enum CliError {
@@ -30,6 +30,7 @@ priv fn dispatch(cmd: str, argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.
         "graph" => cmd_graph(argv)?,
         "vectors" => cmd_vectors(argv)?,
         "report" => cmd_report(argv)?,
+        "mem" => cmd_mem(argv)?,
         "version" | "--version" => {
             say("forse ${FORSE_VERSION}")
             0u8
@@ -157,6 +158,11 @@ priv fn cmd_add(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
                 let nf = forse.core.ingest_prefetch(bytes.view_of(), sha, eid, host)?
                 let _ = forse.core.insert_coverage(eid, "win.prefetch@0.1.0", "ok", "facts=${nf}")?
                 say("prefetch: facts ${nf}")
+            } else if det.format is forse.core.Format.ShellLink {
+                let bytes = std.sys.Fs.read(f)?
+                let nf = forse.core.ingest_lnk(bytes.view_of(), sha, eid, host)?
+                let _ = forse.core.insert_coverage(eid, "win.lnk@0.1.0", "ok", "facts=${nf}")?
+                say("lnk: facts ${nf}")
             } else if det.format is forse.core.Format.RegistryHive {
                 let bytes = std.sys.Fs.read(f)?
                 let (hkind, nf) = forse.core.ingest_hive(bytes.view_of(), sha, eid, host)?
@@ -199,6 +205,21 @@ priv fn cmd_status(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
             say("${r.id}  ${r.format}  ${r.size}  ${short}  ${h}  ${r.path}")
         }
     }
+    0u8
+}
+
+priv fn cmd_mem(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sql.Db } fails { std.sys.IoError, std.Malformed, std.json.Bad, sql.Error, CliError } {
+    if argv.len() < 3u64 {
+        fail CliError.Usage
+    }
+    let dir = argv[1u64].clone()
+    if !(forse.core.manifest_exists(dir)?) {
+        fail CliError.NotACase
+    }
+    forse.core.init_schema()?
+    let (sha, _size) = forse.core.sha256_file(argv[2u64].clone())?
+    let (nproc, nnet, inserted) = forse.core.ingest_mem_file(argv[2u64].clone(), sha, 0i64)?
+    say("mem: processes ${nproc}, cmdline/net facts ${inserted} (net entries ${nnet})")
     0u8
 }
 
@@ -282,6 +303,8 @@ priv fn cmd_analyze(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     say("analyze: usn facts ${su.facts_scanned}, new entities ${su.entities}, new edges ${su.edges}")
     let sn = forse.core.analyze_net()?
     say("analyze: net facts ${sn.facts_scanned}, new entities ${sn.entities}, new edges ${sn.edges}")
+    let sme = forse.core.analyze_mem()?
+    say("analyze: mem entities ${sme.entities} (from ${sme.facts_scanned} facts)")
     let sp = forse.core.analyze_prefetch()?
     say("analyze: prefetch facts ${sp.facts_scanned}, new entities ${sp.entities}, new edges ${sp.edges}")
     let rs = forse.core.run_rules()?

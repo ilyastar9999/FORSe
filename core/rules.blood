@@ -541,7 +541,25 @@ pub fn run_rules() -> RuleStats needs { sql.Db } fails { sql.Error } {
     n += rule_usn_service_link()?
     n += rule_beacon_like_flow()?
     n += rule_logon_flow_match()?
-    RuleStats { findings: n, rules: 14u64 }
+    n += rule_mem_suspicious_cmdline()?
+    RuleStats { findings: n, rules: 15u64 }
+}
+
+/// Detect suspicious command lines (powershell -enc / -w hidden / iex / FromBase64String).
+pub fn rule_mem_suspicious_cmdline() -> u64 needs { sql.Db } fails { sql.Error } {
+    let facts = sql"SELECT id, attrs, COALESCE(time_ns, 0) AS time_ns FROM facts WHERE kind = 'mem.win.cmdline' ORDER BY id".query_as<UsnRFact>()?
+    let n: u64 = 0u64
+    for f in facts {
+        let cmdline = std.text.ascii_lower_str(f.attrs.clone())
+        if cmdline.contains("powershell") {
+            if cmdline.contains("-enc") || cmdline.contains("-w hidden") || cmdline.contains("iex") || cmdline.contains("frombase64string") {
+                let title = "suspicious powershell cmdline"
+                let _ = finding_add("high".clone(), title, "[\"T1059\"]".clone(), "corr.mem_suspicious_cmdline".clone(), f.attrs.clone(), f.time_ns)?
+                n += 1u64
+            }
+        }
+    }
+    n
 }
 
 test "private ip classifier" {
