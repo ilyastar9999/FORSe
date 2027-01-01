@@ -204,3 +204,23 @@ Detect: `.lnk` -> ShellLink. Unit-tested on a synthetic byte-exact .lnk.
 - Registry executed-programs: Shimcache (Win10 "10ts" variant + big-data `db`
   reassembly), UserAssist, Amcache -> File entities + executed_on/ran_on;
   rule `corr.shimcache_suspicious` (T1036). 17 rules total.
+
+## Linux artifacts, VAD injections, Sigma rules (done)
+
+- ext2/3/4 reader: superblock + group descriptors + extent-mapped files;
+  `ingest_ext_image` carves /var/log (auth.log/secure/syslog) and /etc/passwd
+  from raw images without an NTFS volume. Facts: linux.auth.event, linux.auth.ssh
+  (user/ip/port/method/result), linux.passwd.entry (is_uid0_extra flag).
+  Rules: corr.linux_ssh_bruteforce (T1110, medium), corr.linux_extra_uid0 (T1098,
+  high), corr.linux_auth_accepted_from_new_ip (T1078, low). Verified on a
+  mkfs.ext4 + debugfs-built image: 10 facts, 2 findings, 1:1 with source files.
+- Memory VAD walk (offsets from the 14393 ISF: VadRoot @0x5D8, _MMVAD_SHORT
+  VadFlags @+48 (Protection bits 3-7, PrivateMemory bit 15), VadFlags1 @+52
+  (CommitCharge), protection idx 6 = PAGE_EXECUTE_READWRITE):
+  mem.win.vad facts, `forse mem-vad`, rule corr.mem_injected_vad (T1055, high).
+  Cross-checked with volatility3 malfind on citadeldc01.mem: processes match 1:1
+  (13 candidates, 3 findings; whitelist keeps system processes clean).
+- Sigma-compatible YAML rules: `forse rules <case> [--dir rules]` (--check mode
+  validates a directory). rules/ ships 8 sigma-format rules; on EVTX-ATTACK-SAMPLES
+  they cover 100% of the corr-rule findings and add service/RDP creations.
+- HTML report: header severity/kind counters + sorted timeline table (200 rows).
