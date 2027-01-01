@@ -319,6 +319,46 @@ pub fn analyze_evtx() -> NormStats needs { sql.Db } fails { sql.Error } {
                     }
                 }
             }
+        } else if event_id == 4768i64 {
+            // Kerberos TGT request (AS-REQ): user -> krbtgt ticket service, source IP
+            let (_, uopt, unew) = user_entity(computer.clone(), host_id, pairs.clone(), "TargetSid".clone(), "TargetUserName".clone(), "TargetDomainName".clone())?
+            if unew { n_ent += 1u64 }
+            if uopt is .Some(uidv) {
+                let svc = pv(pairs.clone(), "ServiceName".clone()) ?? "krbtgt".clone()
+                let (svc_id, snew) = entity_upsert("Service", key_svc(computer.clone(), svc.clone()), .Some(host_id), svc.clone())?
+                if snew { n_ent += 1u64 }
+                if edge_insert(uidv, svc_id, "tgt_request", fid, "norm.evtx.4768", 1.0f64, true, tns)? { n_edge += 1u64 }
+            }
+            if pv(pairs.clone(), "IpAddress".clone()) is .Some(ip) {
+                if ip != "127.0.0.1" && ip != "::1" && ip != "-" {
+                    let (ip_id, ipnew) = entity_upsert("Endpoint", key_ip(ip.clone()), .None, ip.clone())?
+                    if ipnew { n_ent += 1u64 }
+                    if uopt is .Some(uidv) {
+                        if edge_insert(ip_id, uidv, "logon_from", fid, "norm.evtx.4768", 0.9f64, false, tns)? { n_edge += 1u64 }
+                    }
+                }
+            }
+        } else if event_id == 4769i64 {
+            // Kerberos service ticket (TGS-REQ): user -> requested service, source IP
+            let (_, uopt, unew) = user_entity(computer.clone(), host_id, pairs.clone(), "TargetSid".clone(), "TargetUserName".clone(), "".clone())?
+            if unew { n_ent += 1u64 }
+            if uopt is .Some(uidv) {
+                let svc = pv(pairs.clone(), "ServiceName".clone()) ?? "".clone()
+                if !svc.is_empty() {
+                    let (svc_id, snew) = entity_upsert("Service", key_svc(computer.clone(), svc.clone()), .Some(host_id), svc.clone())?
+                    if snew { n_ent += 1u64 }
+                    if edge_insert(uidv, svc_id, "tgs_request", fid, "norm.evtx.4769", 1.0f64, true, tns)? { n_edge += 1u64 }
+                }
+            }
+            if pv(pairs.clone(), "IpAddress".clone()) is .Some(ip) {
+                if ip != "127.0.0.1" && ip != "::1" && ip != "-" {
+                    let (ip_id, ipnew) = entity_upsert("Endpoint", key_ip(ip.clone()), .None, ip.clone())?
+                    if ipnew { n_ent += 1u64 }
+                    if uopt is .Some(uidv) {
+                        if edge_insert(ip_id, uidv, "logon_from", fid, "norm.evtx.4769", 0.9f64, false, tns)? { n_edge += 1u64 }
+                    }
+                }
+            }
         } else if event_id == 4688i64 {
             // process creation (Security)
             if pv(pairs.clone(), "NewProcessName".clone()) is .Some(img) {

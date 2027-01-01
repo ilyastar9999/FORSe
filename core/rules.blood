@@ -824,7 +824,120 @@ pub fn run_rules() -> RuleStats needs { sql.Db } fails { sql.Error } {
     n += rule_linux_extra_uid0()?
     n += rule_linux_auth_new_ip()?
     n += rule_autoruns_suspicious()?
-    RuleStats { findings: n, rules: 21u64 }
+    n += rule_kerberos_bruteforce()?
+    n += rule_ad_object_deleted()?
+    n += rule_kerberos_rc4()?
+    RuleStats { findings: n, rules: 24u64 }
+}
+
+/// Rule: Kerberos pre-auth failures (4771) or failed TGT requests (4768 with Status != 0x0)
+/// concentrated on one account (>= 10) — password spraying / online guessing (T1110.003).
+pub fn rule_kerberos_bruteforce() -> u64 needs { sql.Db } fails { sql.Error } {
+    let n: u64 = 0u64
+    let names: Vec<str> = Vec.new()
+    let counts: Vec<i64> = Vec.new()
+    let first: Vec<i64> = Vec.new()
+    let kinds: Vec<str> = Vec.new()
+    kinds.push("win.evtx.4771".clone())
+    kinds.push("win.evtx.4768".clone())
+    for k in kinds {
+        for f in facts_of_kind(k.clone())? {
+            let pairs = pairs_of(f.attrs.clone())
+            let acct = pv(pairs.clone(), "TargetUserName".clone()) ?? "?".clone()
+            let ok = pv(pairs.clone(), "Status".clone()) ?? "0x00000000".clone()
+            let failed = k == "win.evtx.4771" || (ok != "0x0" && ok != "0x00000000")
+            if !failed {
+                continue
+            }
+            let found: u64 = 0
+            let i: u64 = 0
+            while i < names.len() {
+                if names[i] == acct {
+                    found = i + 1u64
+                }
+                i += 1u64
+            }
+            if found == 0u64 {
+                names.push(acct)
+                counts.push(1i64)
+                first.push(f.time_ns)
+            } else {
+                counts[found - 1u64] = counts[found - 1u64] + 1i64
+            }
+        }
+    }
+    let i: u64 = 0
+    while i < names.len() {
+        if counts[i] >= 10i64 {
+            let title = "Kerberos failures x${counts[i]} on ${names[i]}"
+            let fj = "[]"
+            if finding_add("medium".clone(), title, "[\"T1110.003\"]".clone(), "corr.kerberos_bf".clone(), fj, first[i])? {
+                n += 1u64
+            }
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Rule: AD object deleted (5141) or sensitive attribute changed (5136: pwd*/member) —
+/// high when the DN points at Users or an Admin container, else medium.
+pub fn rule_ad_object_deleted() -> u64 needs { sql.Db } fails { sql.Error } {
+    let n: u64 = 0u64
+    for f in facts_of_kind("win.evtx.5141".clone())? {
+        let pairs = pairs_of(f.attrs.clone())
+        let dn = pv(pairs.clone(), "ObjectDN".clone()) ?? "?".clone()
+        let low = std.text.ascii_lower_str(dn.clone())
+        let sev = if low.contains("/users/") || low.contains("admin") { "high".clone() } else { "medium".clone() }
+        let title = "AD object deleted: ${dn}"
+        let fj = "[${f.id}]"
+        if finding_add(sev, title, "[\"T1070\"]".clone(), "corr.ad_object_deleted".clone(), fj, f.time_ns)? {
+            n += 1u64
+        }
+    }
+    for f in facts_of_kind("win.evtx.5136".clone())? {
+        let pairs = pairs_of(f.attrs.clone())
+        let attr = std.text.ascii_lower_str(pv(pairs.clone(), "AttributeLDAPDisplayName".clone()) ?? "".clone())
+        if attr.contains("pwd") || attr.contains("member") {
+            let dn = pv(pairs.clone(), "ObjectDN".clone()) ?? "?".clone()
+            let title = "Sensitive AD attribute changed: ${attr} on ${dn}"
+            let fj = "[${f.id}]"
+            if finding_add("medium".clone(), title, "[\"T1098\"]".clone(), "corr.ad_object_deleted".clone(), fj, f.time_ns)? {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
+/// Rule: service ticket issued with legacy RC4-HMAC crypto (4769, TicketEncryptionType
+/// 0x17) — deterministic indicator of ticket downgrade / old KRBTGT material (T1558).
+pub fn rule_kerberos_rc4() -> u64 needs { sql.Db } fails { sql.Error } {
+    let n: u64 = 0u64
+    let seen: Vec<str> = Vec.new()
+    for f in facts_of_kind("win.evtx.4769".clone())? {
+        let pairs = pairs_of(f.attrs.clone())
+        let et = std.text.ascii_lower_str(pv(pairs.clone(), "TicketEncryptionType".clone()) ?? "".clone())
+        if et == "0x17" || et == "0x00000017" {
+            let acct = pv(pairs.clone(), "TargetUserName".clone()) ?? "?".clone()
+            let svc = pv(pairs.clone(), "ServiceName".clone()) ?? "?".clone()
+            let dup = "${acct}->${svc}"
+            let already = false
+            let i: u64 = 0
+            while i < seen.len() {
+                if seen[i] == dup { already = true }
+                i += 1u64
+            }
+            if already { continue }
+            seen.push(dup.clone())
+            let title = "RC4 service ticket: ${acct} -> ${svc}"
+            let fj = "[${f.id}]"
+            if finding_add("medium".clone(), title, "[\"T1558.003\"]".clone(), "corr.kerberos_rc4".clone(), fj, f.time_ns)? {
+                n += 1u64
+            }
+        }
+    }
+    n
 }
 
 /// Executable downloads through the browser (Chrome/Edge History DB):
