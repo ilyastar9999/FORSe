@@ -202,7 +202,7 @@ test "uco_type_for mapping" {
 }
 
 test "case_json round-trips as JSON" {
-    provide { std.sys.Clock.Test } {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.SystemFs } {
         let t = std.test.TempDir.with_prefix("forse-export")?
         defer t.close_quiet()
         let db = t.join("case.db")?

@@ -19,6 +19,11 @@ pub const HOP_MAX: u64 = 6u64
 pub const CARD_W: f32 = 300.0
 /// Rough popup card height used for edge-of-map reflection (real height hugs content).
 pub const CARD_H_EST: f32 = 180.0
+/// Chips are drawn as widgets over the canvas; beyond this many visible nodes the
+/// remainder fall back to plain dots (canvas-only) to keep layout cheap.
+pub const CHIP_MAX: u64 = 120u64
+pub const CHIP_H: f32 = 16.0
+pub const CHIP_PAD_X: f32 = 6.0
 
 @derive(Copy, Eq)
 pub enum Msg {
@@ -30,7 +35,7 @@ pub enum Msg {
     Expand,
     Clear,
     /// Open/close the node popup card (details next to the selected dot).
-    Popup { open: bool },
+    Popup { open: bool, sel: i32 },
 }
 
 pub struct GNode {
@@ -670,6 +675,76 @@ priv fn lane_label(s: State, lane: u32) -> str {
     }
 }
 
+/// Short in-chip label by kind: last meaningful path component, truncated with "…".
+priv fn chip_label(nd: GNode) -> str {
+    let full = nd.label.clone()
+    // last path separator piece (both / and \), else the whole label
+    let cut: u64 = {
+        let acc: u64 = 0u64
+        let i2: u64 = 0u64
+        while i2 < full.len() {
+            let b2 = full.byte(i2)
+            if b2 == '/' || b2 == 92u8 {
+                acc = i2 + 1u64
+            }
+            i2 += 1u64
+        }
+        acc
+    }
+    let tail = full[cut..full.len()].clone()
+    let txt: str = if tail.is_empty() { full.clone() } else { tail }
+    // Endpoint/Flow: last space-separated token; LogonSession: "user @ …" head
+    let is_net = nd.kind == "Endpoint" || nd.kind == "Flow"
+    let is_logon = nd.kind == "LogonSession"
+    let is_logon = nd.kind == "LogonSession"
+    let t2: str = if is_net {
+        let sp: u64 = {
+            let acc: u64 = 0u64
+            let i3: u64 = 0u64
+            while i3 < txt.len() {
+                if txt.byte(i3) == ' ' {
+                    acc = i3 + 1u64
+                }
+                i3 += 1u64
+            }
+            acc
+        }
+        let cand = txt[sp..txt.len()].clone()
+        if cand.is_empty() { txt } else { cand }
+    } else if is_logon {
+        let at: u64 = {
+            let acc: u64 = txt.len()
+            let i4: u64 = 0u64
+            while i4 + 3u64 <= txt.len() {
+                if txt.byte(i4) == ' ' && txt.byte(i4 + 1u64) == '@' && txt.byte(i4 + 2u64) == ' ' {
+                    acc = i4
+                    i4 = txt.len()
+                } else {
+                    i4 += 1u64
+                }
+            }
+            acc
+        }
+        let cand = txt[0u64..at].clone()
+        if cand.is_empty() { txt } else { cand }
+    } else {
+        txt
+    }
+    let lim: u64 = 22u64
+    if t2.len() > lim {
+        let head = t2[0u64..lim].clone()
+        "${head}…"
+    } else {
+        t2
+    }
+}
+
+/// Estimated chip width for pick hit-testing (text ~5.5 px/char at 10 pt + padding).
+priv fn chip_w_est(lbl: str) -> f32 {
+    let w = 12.0 + lbl.len().to_f32() * 5.5
+    if w > 200.0 { 200.0 } else { w }
+}
+
 priv fn paint_tile(mut c: ui.canvas.Ctx, s: State, tile_y: f32, mw: f32, th: f32) {
     c.set_clip(ui.Rect.new(0.0, 0.0, mw, th))
     let seli: i64 = s.sel.to_i64()
@@ -715,37 +790,8 @@ priv fn paint_tile(mut c: ui.canvas.Ctx, s: State, tile_y: f32, mw: f32, th: f32
             let is_sel = s.sel == ni.to_i32()
             let is_hover = s.hover == ni.to_i32()
             let is_find = nd.find >= 0i32 && !is_sel
-            // halo under the hovered dot
-            if is_hover {
-                let halo = ui.canvas.StrokeStyle {
-                    width: 12.0,
-                    ink: ui.Color.with_alpha(ink, 0.18),
-                    caps: ui.CAP_ROUND,
-                    ..ui.canvas.StrokeStyle.plain(ink)
-                }
-                c.line(ui.canvas.Pt.new(nx, ly), ui.canvas.Pt.new(nx + 0.2, ly), halo)
-            }
-            // finding: small red outline ring
-            if is_find {
-                let fr = ui.canvas.StrokeStyle {
-                    width: 1.2,
-                    ink: ui.Color.srgb(255u8, 90u8, 90u8, 0.85),
-                    caps: ui.CAP_ROUND,
-                    ..ui.canvas.StrokeStyle.plain(ink)
-                }
-                c.arc(ui.canvas.Pt.new(nx, ly), 6.0, 0.0, 6.2832, fr)
-            }
-            // selected: white ring
-            if is_sel {
-                let sr = ui.canvas.StrokeStyle {
-                    width: 1.5,
-                    ink: ui.Color.srgb(255u8, 255u8, 255u8, 0.95),
-                    caps: ui.CAP_ROUND,
-                    ..ui.canvas.StrokeStyle.plain(ink)
-                }
-                c.arc(ui.canvas.Pt.new(nx, ly), 7.5, 0.0, 6.2832, sr)
-            }
-            let r: f32 = if is_hover || is_sel { 4.5 } else { 3.0 }
+            // anchor dot under the chip
+            let r: f32 = 2.0
             let dot = ui.canvas.StrokeStyle {
                 width: r,
                 ink,
@@ -753,6 +799,36 @@ priv fn paint_tile(mut c: ui.canvas.Ctx, s: State, tile_y: f32, mw: f32, th: f32
                 ..ui.canvas.StrokeStyle.plain(ink)
             }
             c.line(ui.canvas.Pt.new(nx, ly), ui.canvas.Pt.new(nx + 0.2, ly), dot)
+            // hover halo under the anchor
+            if is_hover {
+                let halo = ui.canvas.StrokeStyle {
+                    width: 9.0,
+                    ink: ui.Color.with_alpha(ink, 0.16),
+                    caps: ui.CAP_ROUND,
+                    ..ui.canvas.StrokeStyle.plain(ink)
+                }
+                c.line(ui.canvas.Pt.new(nx, ly), ui.canvas.Pt.new(nx + 0.2, ly), halo)
+            }
+            // finding: small red outline ring around the anchor
+            if is_find {
+                let fr = ui.canvas.StrokeStyle {
+                    width: 1.2,
+                    ink: ui.Color.srgb(255u8, 90u8, 90u8, 0.85),
+                    caps: ui.CAP_ROUND,
+                    ..ui.canvas.StrokeStyle.plain(ink)
+                }
+                c.arc(ui.canvas.Pt.new(nx, ly), 4.5, 0.0, 6.2832, fr)
+            }
+            // selected: white ring around the anchor
+            if is_sel {
+                let sr = ui.canvas.StrokeStyle {
+                    width: 1.5,
+                    ink: ui.Color.srgb(255u8, 255u8, 255u8, 0.95),
+                    caps: ui.CAP_ROUND,
+                    ..ui.canvas.StrokeStyle.plain(ink)
+                }
+                c.arc(ui.canvas.Pt.new(nx, ly), 5.5, 0.0, 6.2832, sr)
+            }
         }
         k += 1u64
     }
@@ -808,6 +884,71 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                                 paint_tile(mut c, s, ty, mapw, tile_h)
                             }
                             ti += 1u64
+                        }
+                    }
+                    let chips_st = v.style(ui.Style { overlay: true, blocks_input: false })
+                    let chip_hug = v.style(ui.Style { overlay: true, blocks_input: false, group_opacity: true })
+                    v.stack("chips", ui.Box { w: .Fill, h: .Fill, style: chips_st }) { mut v =>
+                        let ck: u64 = 0u64
+                        while ck < s.vis.len() && ck < CHIP_MAX {
+                            let ci = s.vis[ck].to_u64()
+                            let cnd = s.g.nodes[ci]
+                            let cnx = sx(s, cnd.t, mapw)
+                            let cny = sy(s, cnd.lane, ci)
+                            let clbl = chip_label(cnd)
+                            if cny >= -CHIP_H && cny <= body_h + CHIP_H {
+                                let cx = cnx - 2.0 - chip_w_est(clbl)
+                                let cy = if cny - CHIP_H - 5.0 < 2.0 { cny + 6.0 } else { cny - CHIP_H - 5.0 }
+                                let border_col = ui.Color.with_alpha(kind_color(cnd.kind.clone()), 0.55)
+                                let base_chip = v.style(ui.Style {
+                                    bg: .Some(ui.Color.srgb(28u8, 32u8, 42u8, 0.92))
+                                    border_w: 1.0
+                                    border: .Some(border_col)
+                                    radius: 3.0
+                                    corners: ui.CornerShape.Rounded
+                                    pad: ui.Insets { left: CHIP_PAD_X, top: 1.0, right: CHIP_PAD_X, bottom: 1.0, specified: true }
+                                    font: ui.Font.aligned(10.0, ui.FACE_REGULAR, ui.TextAlign.Right)
+                                    color: .Some(ui.Color.srgb(214u8, 220u8, 234u8, 0.97))
+                                    hover_bg: .Some(ui.Color.srgb(48u8, 54u8, 72u8, 0.96))
+                                })
+                                let st = if s.sel == ci.to_i32() {
+                                    v.style(ui.Style {
+                                        bg: .Some(ui.Color.srgb(36u8, 42u8, 58u8, 0.95))
+                                        border_w: 1.4
+                                        border: .Some(ui.Color.srgb(240u8, 240u8, 245u8, 0.9))
+                                        radius: 3.0
+                                        corners: ui.CornerShape.Rounded
+                                        pad: ui.Insets { left: CHIP_PAD_X, top: 1.0, right: CHIP_PAD_X, bottom: 1.0, specified: true }
+                                        font: ui.Font.aligned(10.0, ui.FACE_MEDIUM, ui.TextAlign.Right)
+                                        color: .Some(ui.Color.srgb(240u8, 244u8, 252u8, 1.0))
+                                    })
+                                } else if s.hover == ci.to_i32() {
+                                    v.style(ui.Style {
+                                        bg: .Some(ui.Color.srgb(48u8, 54u8, 72u8, 0.96))
+                                        border_w: 1.0
+                                        border: .Some(ui.Color.with_alpha(kind_color(cnd.kind.clone()), 0.9))
+                                        radius: 3.0
+                                        corners: ui.CornerShape.Rounded
+                                        pad: ui.Insets { left: CHIP_PAD_X, top: 1.0, right: CHIP_PAD_X, bottom: 1.0, specified: true }
+                                        font: ui.Font.aligned(10.0, ui.FACE_REGULAR, ui.TextAlign.Right)
+                                        color: .Some(ui.Color.srgb(235u8, 240u8, 250u8, 1.0))
+                                    })
+                                } else {
+                                    base_chip
+                                }
+                                let lay_c = v.style(ui.Style { overlay: true, blocks_input: false })
+                                v.stack("chip${ck}", ui.Box { w: .Fill, h: .Fill, style: lay_c }) { mut v =>
+                                    v.col("cp", ui.Box { w: .Fill, h: .Fill, style: chip_hug }) { mut v =>
+                                        v.spacer("ctop", .Fill, .Fixed { pt: cy })
+                                        v.row("cmid", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                            v.spacer("cleft", .Fixed { pt: cx }, .Fixed { pt: 0.0 })
+                                            v.button_styled("cl", clbl, st, Msg.Popup { open: true, sel: ci.to_i32() })
+                                            v.spacer("cright", .Fill, .Fixed { pt: 0.0 })
+                                        }
+                                    }
+                                }
+                            }
+                            ck += 1u64
                         }
                     }
                     // hover: single-line label in the bottom-left corner of the map
@@ -900,7 +1041,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                                         v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                                             v.text("ttl", nd.label.clone(), title_st)
                                             v.spacer("sp", .Fill, .Hug)
-                                            v.button("x", "✕", .Popup { open: false })
+                                            v.button("x", "✕", .Popup { open: false, sel: s.sel })
                                         }
                                         v.text("kind", "${nd.kind} · lane: ${lane_label(s, nd.lane)}", kind_st)
                                         v.text("key", nd.key.clone(), key_st)
@@ -911,7 +1052,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                                         }
                                         v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
                                             v.button("exp", "Expand", Msg.Expand)
-                                            v.button("cls", "Close", .Popup { open: false })
+                                            v.button("cls", "Close", .Popup { open: false, sel: s.sel })
                                         }
                                     }
                                     v.spacer("pright", .Fill, .Fixed { pt: 0.0 })
@@ -996,8 +1137,13 @@ fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             recompute(mut s)
             fit(mut s)
         },
-        .Popup { open } => {
-            s.popup = open
+        .Popup { open, sel } => {
+            if open && sel >= 0i32 {
+                s.sel = sel
+                s.popup = true
+            } else {
+                s.popup = open
+            }
         },
         .Ptr { k, x, y, dx, dy, mw, mh } => {
             let fx = x.to_f32() / 4.0
