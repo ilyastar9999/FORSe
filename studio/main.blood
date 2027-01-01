@@ -24,6 +24,11 @@ pub const CARD_H_EST: f32 = 180.0
 pub const CHIP_MAX: u64 = 120u64
 pub const CHIP_H: f32 = 16.0
 pub const CHIP_PAD_X: f32 = 6.0
+/// Organic layout constants (BloodHound-style force-directed cloud).
+pub const NODE_R: f32 = 13.0
+pub const ORG_K: f32 = 95.0
+pub const SIM_WARM: u32 = 36u32
+pub const SIM_IDLE: u32 = 2u32
 
 @derive(Copy, Eq)
 pub enum Msg {
@@ -36,6 +41,25 @@ pub enum Msg {
     Clear,
     /// Open/close the node popup card (details next to the selected dot).
     Popup { open: bool, sel: i32 },
+    /// Toggle layout mode between Organic (force) and Time lanes.
+    Layout,
+}
+
+/// Short monogram letter for the node circle, by kind (BloodHound-style).
+priv fn kind_letter(k: str) -> str {
+    if k == "User" { return "U" }
+    if k == "Process" { return "P" }
+    if k == "Service" { return "S" }
+    if k == "File" { return "F" }
+    if k == "Host" { return "H" }
+    if k == "Endpoint" { return "E" }
+    if k == "LogonSession" { return "L" }
+    if k == "Domain" { return "D" }
+    if k == "RegistryKey" { return "R" }
+    if k == "Task" { return "T" }
+    if k == "Flow" { return "W" }
+    if k == "Group" { return "G" }
+    "?"
 }
 
 pub struct GNode {
@@ -101,6 +125,15 @@ pub struct State {
     pub mh: f32,
     /// Whether the popup detail card is shown next to the selected node.
     pub popup: bool,
+    /// Layout mode: 0 = Organic (force-directed, default), 1 = Time lanes (legacy).
+    pub layout: u8,
+    /// Force simulation state: node index -> (x, y, vx, vy) in map pixels.
+    /// Kept for every node so positions survive visibility changes.
+    pub pos: Vec<(f32, f32, f32, f32)>,
+    /// How many warm-up frames remain for the simulation after a rebuild.
+    pub sim_left: u32,
+    /// Last known visible-count the simulation was seeded for (0 = needs seed).
+    pub sim_seed_n: u64,
 }
 
 @derive(sql.Row)
@@ -435,6 +468,12 @@ priv fn sy(s: State, lane: u32, ni: u64) -> f32 {
 
 /// Recompute the visible node/edge sets and lane rows from focus + expansion.
 priv fn recompute(mut s: State) {
+    // advance the organic layout simulation; mapw estimated from design constants
+    if s.layout == 0u8 {
+        let mw_est: f32 = if s.mw > 1.0 { s.mw } else { MAP_W }
+        let mh_est: f32 = if s.mh > 1.0 { s.mh - HEAD_H } else { MAP_H - HEAD_H }
+        sim_prepare(mut s, mw_est, mh_est)
+    }
     let n = s.g.nodes.len()
     let mark = Vec.new()
     let i: u64 = 0u64
@@ -648,13 +687,21 @@ priv fn fit(mut s: State) {
 
 priv fn pick(s: State, x: f32, y: f32) -> i32 {
     let best: i32 = -1i32
-    let bestd: f32 = 10.0
+    let bestd: f32 = NODE_R + 6.0
     let i: u64 = 0u64
     while i < s.vis.len() {
         let ni = s.vis[i].to_u64()
         let nd = s.g.nodes[ni]
-        let nx = sx(s, nd.t, s.mw)
-        let ny = sy(s, nd.lane, ni)
+        let nx: f32 = if s.layout == 0u8 {
+            s.pos[ni].0
+        } else {
+            sx(s, nd.t, s.mw)
+        }
+        let ny: f32 = if s.layout == 0u8 {
+            s.pos[ni].1
+        } else {
+            sy(s, nd.lane, ni)
+        }
         let dx = nx - x
         let dy = ny - y
         let d = std.f32.sqrt(dx * dx + dy * dy)
@@ -743,6 +790,341 @@ priv fn chip_label(nd: GNode) -> str {
 priv fn chip_w_est(lbl: str) -> f32 {
     let w = 12.0 + lbl.len().to_f32() * 5.5
     if w > 200.0 { 200.0 } else { w }
+}
+
+/// Ensure the simulation position vector covers all nodes; seed new entries in a
+/// circle around the map centre (BloodHound-style initial burst).
+priv fn sim_ensure(mut s: State, mw: f32, mh: f32) {
+    let n = s.g.nodes.len()
+    if s.pos.len() >= n {
+        return
+    }
+    let cx = mw / 2.0
+    let cy = mh / 2.0
+    let i: u64 = s.pos.len()
+    while i < n {
+        let a = i.to_f32() * 2.399963
+        let r = 40.0 + (i.to_f32() * 7.3) % 220.0
+        s.pos.push((cx + std.f32.cos(a) * r, cy + std.f32.sin(a) * r, 0.0, 0.0))
+        i += 1u64
+    }
+}
+
+/// One force-directed simulation step over the visible set (Fruchterman-Reingold-ish).
+priv fn sim_step(mut s: State, mw: f32, mh: f32, vis_n: u64) {
+    if vis_n == 0u64 {
+        return
+    }
+    let k = ORG_K
+    let cx = mw / 2.0
+    let cy = mh / 2.0
+    // repulsion: all visible pairs
+    let i: u64 = 0u64
+    while i < vis_n {
+        let ni = s.vis[i].to_u64()
+        let j = i + 1u64
+        while j < vis_n {
+            let nj = s.vis[j].to_u64()
+            let pi = s.pos[ni]
+            let pj = s.pos[nj]
+            let dx = pi.0 - pj.0
+            let dy = pi.1 - pj.1
+            let d2 = dx * dx + dy * dy
+            if d2 < 1.0 {
+                d2 = 1.0
+            }
+            let d = std.f32.sqrt(d2)
+            if d < 1100.0 {
+                let f = k * k * 3.4 / d2
+                let ux = dx / d
+                let uy = dy / d
+                s.pos[ni].2 = s.pos[ni].2 + ux * f
+                s.pos[ni].3 = s.pos[ni].3 + uy * f
+                s.pos[nj].2 = s.pos[nj].2 - ux * f
+                s.pos[nj].3 = s.pos[nj].3 - uy * f
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    // attraction along visible edges toward ring distance k
+    let e: u64 = 0u64
+    while e < s.vis_e.len() {
+        let ed = s.g.edges[s.vis_e[e].to_u64()]
+        let a = ed.s.to_u64()
+        let b = ed.d.to_u64()
+        let pa = s.pos[a]
+        let pb = s.pos[b]
+        let dx = pb.0 - pa.0
+        let dy = pb.1 - pa.1
+        let d = std.f32.sqrt(std.f32.max(dx * dx + dy * dy, 1.0))
+        let f = (d - k) * 0.20
+        let ux = dx / d
+        let uy = dy / d
+        s.pos[a].2 = s.pos[a].2 + ux * f
+        s.pos[a].3 = s.pos[a].3 + uy * f
+        s.pos[b].2 = s.pos[b].2 - ux * f
+        s.pos[b].3 = s.pos[b].3 - uy * f
+        e += 1u64
+    }
+    // weak gravity to centre + integrate with damping, clamped into the map
+    let i2: u64 = 0u64
+    let m = 14.0
+    while i2 < vis_n {
+        let ni = s.vis[i2].to_u64()
+        let p = s.pos[ni]
+        let gx = (cx - p.0) * 0.20
+        let gy = (cy - p.1) * 0.20
+        let vx = (p.2 + gx) * 0.45
+        let vy = (p.3 + gy) * 0.45
+        let nvx = std.f32.max(-m, std.f32.min(m, vx))
+        let nvy = std.f32.max(-m, std.f32.min(m, vy))
+        let nx = p.0 + nvx
+        let ny = p.1 + nvy
+        if nx < NODE_R + 4.0 {
+            nx = NODE_R + 4.0
+        }
+        if ny < NODE_R + 4.0 {
+            ny = NODE_R + 4.0
+        }
+        if nx > mw - NODE_R - 4.0 {
+            nx = mw - NODE_R - 4.0
+        }
+        if ny > mh - NODE_R - 4.0 {
+            ny = mh - NODE_R - 4.0
+        }
+        // bounded cloud: clamp radius around centre, scaled by the visible count
+        let rx = nx - cx
+        let ry = ny - cy
+        let rad = std.f32.sqrt(std.f32.max(rx * rx + ry * ry, 1.0))
+        let rbase = std.f32.min(mw, mh) * 0.24
+        let rmax = rbase + vis_n.to_f32() * 1.2
+        if rad > rmax {
+            nx = cx + rx / rad * rmax
+            ny = cy + ry / rad * rmax
+        }
+        s.pos[ni].0 = nx
+        s.pos[ni].1 = ny
+        s.pos[ni].2 = nvx
+        s.pos[ni].3 = nvy
+        i2 += 1u64
+    }
+}
+
+/// Rebuild the visible set: seed/reseed the simulation when the membership changes.
+priv fn sim_prepare(mut s: State, mw: f32, mh: f32) -> u64 {
+    sim_ensure(mut s, mw, mh)
+    let vn = s.vis.len()
+    let _force: u64 = 0u64
+    let _ = _force
+    if true {
+        // reseed visible nodes in a circle burst and warm up the layout
+        let cx = mw / 2.0
+        let cy = mh / 2.0
+        let i: u64 = 0u64
+        while i < vn {
+            let ni = s.vis[i].to_u64()
+            let a = i.to_f32() * 2.399963
+            let r = 10.0 + (i.to_f32() * 13.7) % 40.0
+            s.pos[ni].0 = cx + std.f32.cos(a) * r
+            s.pos[ni].1 = cy + std.f32.sin(a) * r
+            s.pos[ni].2 = 0.0
+            s.pos[ni].3 = 0.0
+            i += 1u64
+        }
+        s.sim_seed_n = vn
+        s.sim_left = SIM_WARM
+        let w: u32 = 0u32
+        let _ = w
+        while s.sim_left > 0u32 {
+            sim_step(mut s, mw, mh, vn)
+            s.sim_left -= 1u32
+        }
+        // deep relaxation so the first frame is already a settled cloud
+        s.sim_left = 90u32
+        while s.sim_left > 0u32 {
+            sim_step(mut s, mw, mh, vn)
+            s.sim_left -= 1u32
+        }
+    } else {
+        let idle: u32 = SIM_IDLE
+        let k: u32 = 0u32
+        let _ = k
+        let kk: u32 = 0u32
+        let _ = kk
+        let steps = idle
+        let _ = steps
+        s.sim_left = idle
+        while s.sim_left > 0u32 {
+            sim_step(mut s, mw, mh, vn)
+            s.sim_left -= 1u32
+        }
+    }
+    vn
+}
+
+/// Short label under organic circles: trimmed to 18 chars with "…".
+priv fn short_label(move full: str) -> str {
+    let lim: u64 = 18u64
+    if full.len() > lim {
+        let head = full[0u64..lim].clone()
+        "${head}…"
+    } else {
+        full
+    }
+}
+
+/// Whether node ni is directly connected to the selected node (for dim-unrelated).
+priv fn node_linked(s: State, ni: u64) -> bool {
+    if s.sel < 0i32 {
+        return true
+    }
+    let sel = s.sel.to_u64()
+    if ni == sel {
+        return true
+    }
+    let e: u64 = 0u64
+    while e < s.vis_e.len() {
+        let ed = s.g.edges[s.vis_e[e].to_u64()]
+        if (ed.s.to_u64() == sel && ed.d.to_u64() == ni) || (ed.d.to_u64() == sel && ed.s.to_u64() == ni) {
+            return true
+        }
+        e += 1u64
+    }
+    false
+}
+
+/// Organic paint: edges as curved lines, nodes as filled discs (fan of tri_solid),
+/// finding/selection rings around discs. Labels are overlay widgets (see draw()).
+priv fn paint_organic(mut c: ui.canvas.Ctx, s: State, tile_y: f32, mw: f32, th: f32) {
+    c.set_clip(ui.Rect.new(0.0, 0.0, mw, th))
+    if s.vis.len() == 0u64 {
+        return
+    }
+    let seli: i64 = s.sel.to_i64()
+    // dim factor for nodes not related to the selection
+    let linked_n = Vec.new()
+    let i0: u64 = 0u64
+    while i0 < s.g.nodes.len() {
+        linked_n.push(false)
+        i0 += 1u64
+    }
+    if s.sel >= 0i32 {
+        let sel = s.sel.to_u64()
+        linked_n[sel] = true
+        let e: u64 = 0u64
+        while e < s.vis_e.len() {
+            let ed = s.g.edges[s.vis_e[e].to_u64()]
+            if ed.s.to_u64() == sel {
+                linked_n[ed.d.to_u64()] = true
+            }
+            if ed.d.to_u64() == sel {
+                linked_n[ed.s.to_u64()] = true
+            }
+            e += 1u64
+        }
+    } else {
+        let i1: u64 = 0u64
+        while i1 < s.g.nodes.len() {
+            linked_n[i1] = true
+            i1 += 1u64
+        }
+    }
+    // edges: soft quadratic bow (alternating side) so star fans don't stack on one line
+    let e: u64 = 0u64
+    while e < s.vis_e.len() {
+        let ed = s.g.edges[s.vis_e[e].to_u64()]
+        let a = s.pos[ed.s.to_u64()]
+        let b = s.pos[ed.d.to_u64()]
+        let ax = a.0
+        let ay = a.1 - tile_y
+        let bx = b.0
+        let by = b.1 - tile_y
+        let mx = (ax + bx) / 2.0
+        let my = (ay + by) / 2.0
+        let ddx = bx - ax
+        let ddy = by - ay
+        let dl = std.f32.sqrt(std.f32.max(ddx * ddx + ddy * ddy, 1.0))
+        let side = if (ed.s.to_u64() + ed.d.to_u64()) % 2u64 == 0u64 { 1.0 } else { -1.0 }
+        let bow = 0.10 * side
+        let cxp = mx - ddy / dl * dl * bow
+        let cyp = my + ddx / dl * dl * bow
+        let linked = linked_n[ed.s.to_u64()] && linked_n[ed.d.to_u64()]
+        let base_a = if s.sel >= 0i32 && !linked { 0.08 } else { if ed.hard { 0.55 } else { 0.25 } }
+        let ink = if s.sel >= 0i32 && (ed.s.to_i64() == seli || ed.d.to_i64() == seli) {
+            ui.Color.srgb(255u8, 255u8, 255u8, 0.85)
+        } else if ed.hard {
+            ui.Color.srgb(130u8, 148u8, 178u8, base_a)
+        } else {
+            ui.Color.srgb(110u8, 120u8, 140u8, base_a)
+        }
+        let st = ui.canvas.StrokeStyle {
+            width: 1.2
+            ink,
+            dash_period: if ed.hard { 0.0 } else { 7.0 },
+            dash_duty: if ed.hard { 1.0 } else { 0.55 },
+            caps: if ed.hard { 0u32 } else { ui.CAP_DASH },
+            ..ui.canvas.StrokeStyle.plain(ink)
+        }
+        c.quad_bezier(ui.canvas.Pt.new(ax, ay), ui.canvas.Pt.new(cxp, cyp), ui.canvas.Pt.new(bx, by), st)
+        e += 1u64
+    }
+    // nodes: filled disc = 24-segment fan of tri_solid, in map coords (tile band cull)
+    let k: u64 = 0u64
+    while k < s.vis.len() {
+        let ni = s.vis[k].to_u64()
+        let nd = s.g.nodes[ni]
+        let p = s.pos[ni]
+        if p.1 >= tile_y - NODE_R - 2.0 && p.1 <= tile_y + th + NODE_R + 2.0 {
+            let px_ = p.0
+            let py_ = p.1 - tile_y
+            let ink = kind_color(nd.kind.clone())
+            let is_sel = s.sel == ni.to_i32()
+            let is_hover = s.hover == ni.to_i32()
+            let linked = linked_n[ni]
+            let alpha = if linked { 1.0 } else { 0.25 }
+            let fill = ui.Color.with_alpha(if is_hover {
+                ui.Color.mix_srgb(ink, ui.Color.srgb(255u8, 255u8, 255u8, 1.0), 0.45)
+            } else if linked {
+                ink
+            } else {
+                ui.Color.mix_srgb(ink, ui.Color.srgb(10u8, 12u8, 16u8, 1.0), 0.72)
+            }, alpha)
+            let seg = 24u64
+            let si: u64 = 0u64
+            while si < seg {
+                let a0 = si.to_f32() * 6.2832 / seg.to_f32()
+                let a1 = (si + 1u64).to_f32() * 6.2832 / seg.to_f32()
+                c.tri_solid(
+                    ui.canvas.Pt.new(px_, py_),
+                    ui.canvas.Pt.new(px_ + std.f32.cos(a0) * NODE_R, py_ + std.f32.sin(a0) * NODE_R),
+                    ui.canvas.Pt.new(px_ + std.f32.cos(a1) * NODE_R, py_ + std.f32.sin(a1) * NODE_R),
+                    fill,
+                    ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA,
+                )
+                si += 1u64
+            }
+            if nd.find >= 0i32 {
+                let fr = ui.canvas.StrokeStyle {
+                    width: 2.0,
+                    ink: ui.Color.with_alpha(ui.Color.srgb(18u8, 20u8, 28u8, 0.9), alpha),
+                    caps: ui.CAP_ROUND,
+                    ..ui.canvas.StrokeStyle.plain(ink)
+                }
+                c.arc(ui.canvas.Pt.new(px_, py_), NODE_R - 2.5, 0.0, 6.2832, fr)
+            }
+            if is_sel {
+                let sr = ui.canvas.StrokeStyle {
+                    width: 2.0,
+                    ink: ui.Color.srgb(255u8, 255u8, 255u8, 0.95),
+                    caps: ui.CAP_ROUND,
+                    ..ui.canvas.StrokeStyle.plain(ink)
+                }
+                c.arc(ui.canvas.Pt.new(px_, py_), NODE_R + 4.5, 0.0, 6.2832, sr)
+            }
+        }
+        k += 1u64
+    }
 }
 
 priv fn paint_tile(mut c: ui.canvas.Ctx, s: State, tile_y: f32, mw: f32, th: f32) {
@@ -847,6 +1229,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             v.text("title", "FORSe Studio  ·  ${s.g.case_name}", ui.StyleId.none())
             v.text("stats", "${s.g.nodes.len()} entities  ·  ${s.g.edges.len()} edges  ·  ${s.g.n_facts} facts  ·  ${s.g.findings.len()} findings", dim_st)
             v.button("fit", "Fit", Msg.Fit)
+            v.button("layout", if s.layout == 0u8 { "Time lanes" } else { "Organic" }, Msg.Layout)
             v.button("expand", "Expand", Msg.Expand)
             v.button("clear", "Clear", Msg.Clear)
         }
@@ -875,17 +1258,26 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 v.text("trange", "  ${forse.core.iso_utc(s.t0)}   →   ${forse.core.iso_utc(s.t0 + s.tspan)}", dim_st)
                 let body_h = maph - HEAD_H
                 let tile_h = body_h / TILES.to_f32()
+                if s.layout == 0u8 {
+                    // ---- Organic (force-directed) mode: simulate, then draw circles ----
+                    // simulation advances in recompute(); draw only reads positions
+                }
                 v.stack("mapz", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                     v.col("tiles", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                         let ti: u64 = 0u64
                         while ti < TILES {
                             let ty = ti.to_f32() * tile_h
                             v.canvas("tile${ti}", ui.Size { w: mapw, h: tile_h }) { mut c, _tm =>
-                                paint_tile(mut c, s, ty, mapw, tile_h)
+                                if s.layout == 1u8 {
+                                    paint_tile(mut c, s, ty, mapw, tile_h)
+                                } else {
+                                    paint_organic(mut c, s, ty, mapw, tile_h)
+                                }
                             }
                             ti += 1u64
                         }
                     }
+                    if s.layout == 1u8 {
                     let chips_st = v.style(ui.Style { overlay: true, blocks_input: false })
                     let chip_hug = v.style(ui.Style { overlay: true, blocks_input: false, group_opacity: true })
                     // resolve chip collisions per lane: sort by X, push right on overlap,
@@ -1050,6 +1442,53 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                             ck += 1u64
                         }
                     }
+                    } // end lane-mode chip layer
+                    // ---- Organic mode: node labels under circles (overlay widgets) ----
+                    if s.layout == 0u8 {
+                        let labels_st = v.style(ui.Style { overlay: true, blocks_input: false })
+                        let hug_l = v.style(ui.Style { overlay: true, blocks_input: false, group_opacity: true })
+                        v.stack("labels", ui.Box { w: .Fill, h: .Fill, style: labels_st }) { mut v =>
+                            let lk: u64 = 0u64
+                            let vn_l = s.vis.len()
+                            while lk < vn_l && lk < CHIP_MAX {
+                                let li = s.vis[lk].to_u64()
+                                let lnd = s.g.nodes[li].clone()
+                                let lp = s.pos[li]
+                                if lp.1 >= -30.0 && lp.1 <= body_h + 30.0 {
+                                    let linked = node_linked(s, li)
+                                    let show_lbl = s.sel == li.to_i32() || s.hover == li.to_i32() || lnd.find >= 0i32
+                                    if show_lbl {
+                                        let dim_f = if linked { 1.0 } else { 0.28 }
+                                        let lbl_st = v.style(ui.Style {
+                                            font: ui.Font.aligned(10.0, ui.FACE_REGULAR, ui.TextAlign.Center)
+                                            color: .Some(ui.Color.with_alpha(ui.Color.srgb(215u8, 222u8, 236u8, 1.0), dim_f))
+                                        })
+                                        let lay_l = v.style(ui.Style { overlay: true, blocks_input: false })
+                                        let lx = lp.0 - 70.0
+                                        let dodge = if (li % 3u64) == 0u64 {
+                                            0.0
+                                        } else if (li % 3u64) == 1u64 {
+                                            11.0
+                                        } else {
+                                            -11.0
+                                        }
+                                        let ly = lp.1 + NODE_R + 2.0 + dodge
+                                        v.stack("lab${lk}", ui.Box { w: .Fill, h: .Fill, style: lay_l }) { mut v =>
+                                            v.col("lp", ui.Box { w: .Fill, h: .Fill, style: hug_l }) { mut v =>
+                                                v.spacer("ltop", .Fill, .Fixed { pt: ly })
+                                                v.row("lmid", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                                    v.spacer("lleft", .Fixed { pt: lx }, .Fixed { pt: 0.0 })
+                                                    v.text_box("lt", short_label(lnd.label), .Fixed { pt: 140.0 }, .Hug, lbl_st)
+                                                    v.spacer("lright", .Fill, .Fixed { pt: 0.0 })
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                lk += 1u64
+                            }
+                        }
+                    }
                     // hover: single-line label in the bottom-left corner of the map
                     if s.hover >= 0i32 {
                         let hnd = s.g.nodes[s.hover.to_u64()]
@@ -1074,8 +1513,8 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                     if s.popup && s.sel >= 0i32 {
                         let nd = s.g.nodes[s.sel.to_u64()]
                         let ni = s.sel.to_u64()
-                        let nx = sx(s, nd.t, mapw)
-                        let ny = sy(s, nd.lane, ni)
+                        let nx: f32 = if s.layout == 0u8 { s.pos[ni].0 } else { sx(s, nd.t, mapw) }
+                        let ny: f32 = if s.layout == 0u8 { s.pos[ni].1 } else { sy(s, nd.lane, ni) }
                         // place right-below the dot, reflect when it would leave the map
                         let px_ = if nx + 14.0 + CARD_W > mapw {
                             if nx - 14.0 - CARD_W < 4.0 { 4.0 } else { nx - 14.0 - CARD_W }
@@ -1244,14 +1683,25 @@ fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
                 s.popup = open
             }
         },
+        .Layout => {
+            s.layout = if s.layout == 0u8 { 1u8 } else { 0u8 }
+            s.sim_seed_n = 0u64
+        },
         .Ptr { k, x, y, dx, dy, mw, mh } => {
             let fx = x.to_f32() / 4.0
             let fy = y.to_f32() / 4.0
             s.px = x
             s.py = y
             if mw > 1.0 {
+                let first = s.mw <= 1.0
                 s.mw = mw
                 s.mh = mh
+                if first && s.layout == 0u8 {
+                    // the map size just became known: rebuild the organic layout once
+                    let mw_est: f32 = mw
+                    let mh_est: f32 = mh - HEAD_H
+                    let _ = sim_prepare(mut s, mw_est, mh_est)
+                }
             }
             let mapw = if s.mw > 1.0 { s.mw } else { MAP_W }
             let dt_den = mapw.to_f64()
@@ -1346,12 +1796,16 @@ pub fn main() -> u8 needs { std.sys.Env } {
                     mw: 0.0,
                     mh: 0.0,
                     popup: false,
+                    layout: 0u8,
+                    pos: Vec.new(),
+                    sim_left: 0u32,
+                    sim_seed_n: 0u64,
                 }
                 let title = "FORSe Studio — ${st.g.case_name}"
                 recompute(mut st)
                 fit(mut st)
                 provide { ui.WindowHost } {
-                    ui.app.run(title, W, H, move st, draw, on)
+                    ui.app.run(title, W, H, st, draw, on)
                 }
             }
         } catch {
