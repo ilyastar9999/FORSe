@@ -1,0 +1,22 @@
+title: RDP Successful Logon (LogonType 10)
+id: sigma_rdp_login
+status: experimental
+description: >
+  Successful logon with LogonType 10 (RemoteInteractive) — lateral movement
+  via RDP.
+references:
+  - https://attack.mitre.org/techniques/T1021/001/
+author: FORSe
+date: 2027/01/01
+logsource:
+    product: windows
+    service: security
+detection:
+    selection:
+        EventID: 4624
+        LogonType: 10
+    condition: selection
+tags:
+    - attack.t1021.001
+    - attack.lateral_movement
+level: medium

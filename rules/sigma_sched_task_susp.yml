@@ -1,0 +1,25 @@
+title: Suspicious Scheduled Task Created via PowerShell
+id: sigma_sched_task_susp
+status: experimental
+description: >
+  Scheduled task (106) registered whose author string contains powershell —
+  common automated persistence via schtasks.
+references:
+  - https://attack.mitre.org/techniques/T1053/005/
+author: FORSe
+date: 2027/01/01
+logsource:
+    product: windows
+    service: microsoft-windows-taskscheduler/operational
+detection:
+    sel_task:
+        EventID: 106
+        TaskName|contains: 'powershell'
+    sel_author:
+        EventID: 106
+        Author|contains: 'powershell'
+    condition: 1 of sel_*
+tags:
+    - attack.t1053.005
+    - attack.execution
+level: medium

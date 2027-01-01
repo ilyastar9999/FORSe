@@ -884,6 +884,87 @@ pub fn analyze_mem() -> NormStats needs { sql.Db } fails { sql.Error } {
     NormStats { entities: n_ent, edges: n_edge, facts_scanned: n_facts }
 }
 
+// ---- Linux (passwd + auth logs) ---------------------------------------------
+
+@derive(sql.Row)
+priv struct LinFact {
+    id: i64
+    attrs: str
+}
+
+/// Set attrs JSON of an entity (normalize only knows upsert without attrs).
+priv fn entity_set_attrs(id: i64, attrs: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE entities SET attrs = ${attrs} WHERE id = ${id}".exec()?
+}
+
+/// Attr as string: strings verbatim, numbers as decimal text ("" otherwise).
+priv fn attr_num_str(attrs_json: str, key: str) -> str needs { sql.Db } fails { sql.Error } {
+    match attr_field(attrs_json.clone(), key.clone()) {
+        .Some(v) => v,
+        .None => {
+            match attr_i64(attrs_json, key.clone()) {
+                .Some(n) => "${n}",
+                .None => "".clone(),
+            }
+        },
+    }
+}
+
+/// Normalize Linux facts: passwd entries -> User entities (uid/shell/home attrs,
+/// has_account edge to the Host), failed ssh -> Endpoint + soft from_ip_failed edge.
+pub fn analyze_linux() -> NormStats needs { sql.Db } fails { sql.Error } {
+    let n_ent: u64 = 0u64
+    let n_edge: u64 = 0u64
+    let n_facts: u64 = 0u64
+    // /etc/passwd -> User entities
+    let pw = sql"SELECT id, attrs FROM facts WHERE kind = 'linux.passwd.entry' ORDER BY id".query_as<LinFact>()?
+    for f in pw {
+        n_facts += 1u64
+        let hostname = attr_field(f.attrs.clone(), "host".clone()) ?? "unknown".clone()
+        let user = attr_field(f.attrs.clone(), "user".clone()) ?? "".clone()
+        if user.is_empty() {
+            continue
+        }
+        let (host_id, hnew) = entity_upsert("Host", key_host(hostname.clone()), .None, hostname.clone())?
+        if hnew { n_ent += 1u64 }
+        let ukey = "user:${std.text.ascii_lower_str(hostname.clone())}:${std.text.ascii_lower_str(user.clone())}"
+        let (uid_ent, unew) = entity_upsert("User", ukey, .None, user.clone())?
+        if unew { n_ent += 1u64 }
+        let uid = attr_num_str(f.attrs.clone(), "uid".clone())?
+        let gid = attr_num_str(f.attrs.clone(), "gid".clone())?
+        let home = attr_field(f.attrs.clone(), "home".clone()) ?? "".clone()
+        let shell = attr_field(f.attrs.clone(), "shell".clone()) ?? "".clone()
+        let u0 = attr_num_str(f.attrs.clone(), "is_uid0_extra".clone())?
+        let eattrs = "{\"uid\":\"${uid}\",\"gid\":\"${jstr(gid)}\",\"home\":\"${jstr(home)}\",\"shell\":\"${jstr(shell)}\",\"is_uid0_extra\":\"${u0}\"}"
+        entity_set_attrs(uid_ent, eattrs)?
+        if edge_insert(host_id, uid_ent, "has_account", f.id, "norm.linux.passwd", 1.0f64, true, 0i64)? {
+            n_edge += 1u64
+        }
+    }
+    // ssh failures by IP -> Endpoint + soft edge to the host
+    let auth = sql"SELECT id, attrs FROM facts WHERE kind = 'linux.auth.ssh' ORDER BY id".query_as<LinFact>()?
+    for f in auth {
+        n_facts += 1u64
+        let result = attr_field(f.attrs.clone(), "result".clone()) ?? "".clone()
+        if result != "failed" {
+            continue
+        }
+        let ip = attr_field(f.attrs.clone(), "ip".clone()) ?? "".clone()
+        if ip.is_empty() || ip == "-" || ip == "127.0.0.1" || ip == "::1" {
+            continue
+        }
+        let hostname = attr_field(f.attrs.clone(), "host".clone()) ?? "unknown".clone()
+        let (host_id, hnew) = entity_upsert("Host", key_host(hostname.clone()), .None, hostname.clone())?
+        if hnew { n_ent += 1u64 }
+        let (ip_id, ipnew) = entity_upsert("Endpoint", key_ip(ip.clone()), .None, ip.clone())?
+        if ipnew { n_ent += 1u64 }
+        if edge_insert(ip_id, host_id, "from_ip_failed", f.id, "norm.linux.ssh_failed", 0.6f64, false, 0i64)? {
+            n_edge += 1u64
+        }
+    }
+    NormStats { entities: n_ent, edges: n_edge, facts_scanned: n_facts }
+}
+
 priv fn proc_rows_for_session(session_id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
     let out: Vec<i64> = Vec.new()
     let rows = sql"SELECT src FROM edges WHERE dst = ${session_id} AND relation = 'in_session'".query_as<IdRow>()?

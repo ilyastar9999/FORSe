@@ -1,0 +1,653 @@
+/// Sigma-compatible YAML rule loading and matching over EVTX facts.
+/// Supports a YAML subset: scalar keys, block mappings, block/inline lists,
+/// `detection:` selection blocks and `condition:` of the forms `sel`,
+/// `1 of sel*`, `all of sel*`, `1 of them`, `all of them`, and
+/// `sel_a and sel_b` (exact group names).
+/// Selectors: `Field: value | [v1, v2]`, `Field|contains: ...`,
+/// `Field|startswith: ...`, `Field|endswith: ...`.
+/// Fields resolve against fact attrs JSON: `EventID` (from the fact kind
+/// `win.evtx.<id>`), `Channel`/`Computer` (attrs scalars), everything else is
+/// an EventData `data[{n,v}]` pair. Matching is case-insensitive.
+namespace forse.core
+
+pub struct SigmaSel {
+    pub field: str
+    pub op: str // "eq" | "contains" | "startswith" | "endswith"
+    pub values: Vec<str>
+}
+
+pub struct SigmaGroup {
+    pub name: str
+    pub sels: Vec<SigmaSel>
+}
+
+pub struct SigmaRule {
+    pub id: str
+    pub title: str
+    pub status: str
+    pub severity: str
+    pub description: str
+    pub tags: Vec<str>
+    pub groups: Vec<SigmaGroup>
+    pub cond: str
+}
+
+pub struct SigmaErr {
+    pub file: str
+    pub msg: str
+}
+
+pub struct SigmaLoad {
+    pub rules: Vec<SigmaRule>
+    pub errs: Vec<SigmaErr>
+}
+
+@derive(sql.Row)
+priv struct SigFact {
+    id: i64
+    kind: str
+    attrs: str
+    time_ns: i64
+}
+
+// ---------------------------------------------------------------- helpers
+
+priv fn yaml_trim(s: str) -> str {
+    let t = s.trim().clone()
+    if t.len() >= 2u64 && t.starts_with("\"") && t.ends_with("\"") {
+        return t[1u64..t.len() - 1u64].clone()
+    }
+    if t.len() >= 2u64 && t.starts_with("'") && t.ends_with("'") {
+        return t[1u64..t.len() - 1u64].clone()
+    }
+    t
+}
+
+priv fn indent_of(s: str) -> u64 {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == ' ' {
+            i += 1u64
+        } else {
+            return i
+        }
+    }
+    i
+}
+
+/// Split "field|op" into (field, op); no pipe means op "eq".
+priv fn sel_field_op(k: str) -> (str, str) {
+    let kb = std.bytes.of_str(k.clone())
+    let p = std.bytes.find_byte(kb.view_of(), 0u64, k.len(), '|')
+    if p < k.len() {
+        let field = k[0u64..p].clone()
+        let op = k[p + 1u64..k.len()].clone()
+        (field, op)
+    } else {
+        (k.clone(), "eq".clone())
+    }
+}
+
+/// Split "key: value" at the first colon. Returns (key, value, has_inline_value).
+priv fn split_kv(line: str) -> (str, str, bool) {
+    let lb = std.bytes.of_str(line.clone())
+    let p = std.bytes.find_byte(lb.view_of(), 0u64, line.len(), ':')
+    if p < line.len() {
+        let key = line[0u64..p].clone()
+        let rest = line[p + 1u64..line.len()].clone()
+        if rest.trim().is_empty() {
+            (key.trim().clone(), "".clone(), false)
+        } else {
+            (key.trim().clone(), yaml_trim(rest), true)
+        }
+    } else {
+        (line.trim().clone(), "".clone(), false)
+    }
+}
+
+/// Split an inline list "[a, 'b c', d]" into values; a scalar yields itself.
+priv fn split_values(v: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let t = v.trim().clone()
+    if t.starts_with("[") && t.ends_with("]") {
+        let inner = t[1u64..t.len() - 1u64].clone()
+        let cur = std.bytes.Bytes.new()
+        let i: u64 = 0u64
+        while i < inner.len() {
+            let c = inner.byte(i)
+            if c == ',' {
+                let piece = cur.to_str() ?? ""
+                if !piece.trim().is_empty() {
+                    out.push(yaml_trim(piece))
+                }
+                cur.clear()
+            } else if c != '\'' && c != '"' {
+                cur.push_byte(c)
+            }
+            i += 1u64
+        }
+        let last = cur.to_str() ?? ""
+        if !last.trim().is_empty() {
+            out.push(yaml_trim(last))
+        }
+    } else if !t.is_empty() {
+        out.push(yaml_trim(t))
+    }
+    out
+}
+
+priv fn valid_op(op: str) -> bool {
+    op == "eq" || op == "contains" || op == "startswith" || op == "endswith"
+}
+
+priv fn valid_sev(sev: str) -> bool {
+    sev == "critical" || sev == "high" || sev == "medium" || sev == "low" || sev == "informational"
+}
+
+// ------------------------------------------------------------- YAML parser
+
+/// Parse one Sigma rule (YAML subset). Returns (rule, err); exactly one is set.
+pub fn sigma_parse_yaml(text: str) -> (Option<SigmaRule>, str) {
+    let mut_rule = SigmaRule {
+        id: "".clone(),
+        title: "".clone(),
+        status: "test".clone(),
+        severity: "medium".clone(),
+        description: "".clone(),
+        tags: Vec.new(),
+        groups: Vec.new(),
+        cond: "".clone(),
+    }
+    let err = "".clone()
+
+    // parse state
+    let ctx = "top".clone() // top | detection | tags | logsource
+    let det_indent: u64 = 0u64
+    let in_group = false
+    let cur_field = "".clone()
+    let cur_op = "".clone()
+
+    let lines = std.text.split(text, "\n")
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let raw = lines[li].clone()
+        li += 1u64
+        let line = std.text.trim_end(raw.clone()).clone()
+        if line.trim().is_empty() || line.trim().starts_with("#") {
+            continue
+        }
+        let ind = indent_of(line)
+        let body = line[ind..line.len()].clone()
+
+        // list item
+        if body.starts_with("- ") || body == "-" {
+            let item = yaml_trim(body[2..body.len()].clone())
+            if ctx == "tags" {
+                mut_rule.tags.push(item)
+            } else if ctx == "detection" && in_group && !cur_field.is_empty() {
+                // block list item continues the last selector's values
+                let g = mut_rule.groups.len()
+                if g > 0u64 {
+                    let s = mut_rule.groups[g - 1u64].sels.len()
+                    if s > 0u64 {
+                        mut_rule.groups[g - 1u64].sels[s - 1u64].values.push(item)
+                    }
+                }
+            }
+            // list items in other contexts (references, falsepositives, ...) are ignored
+        }
+
+        let (key, val, has_inline) = split_kv(body)
+
+        if ind == 0u64 {
+            if key == "detection" {
+                ctx = "detection".clone()
+                det_indent = 0u64
+                in_group = false
+            } else if key == "tags" {
+                ctx = "tags".clone()
+            } else if key == "logsource" {
+                ctx = "logsource".clone()
+            } else {
+                ctx = "top".clone()
+                if key == "title" {
+                    mut_rule.title = val.clone()
+                } else if key == "id" {
+                    mut_rule.id = val.clone()
+                } else if key == "status" {
+                    mut_rule.status = val.clone()
+                } else if key == "severity" {
+                    mut_rule.severity = val.clone()
+                } else if key == "description" {
+                    mut_rule.description = val.clone()
+                }
+                // author/date/references/falsepositives and other keys are ignored
+            }
+            continue
+        }
+
+        if ctx == "detection" {
+            if det_indent == 0u64 {
+                det_indent = ind
+            }
+            if ind == det_indent {
+                // group name (block) or condition (inline)
+                if key == "condition" || key == "cond" {
+                    mut_rule.cond = val.clone()
+                    in_group = false
+                    cur_field = "".clone()
+                } else if !has_inline {
+                    mut_rule.groups.push(SigmaGroup { name: key.clone(), sels: Vec.new() })
+                    in_group = true
+                    cur_field = "".clone()
+                } else {
+                    err = "unexpected inline key in detection: ${key}".clone()
+                }
+                continue
+            }
+            if ind > det_indent && in_group {
+                let (fkey, fop) = sel_field_op(key.clone())
+                if !valid_op(fop.clone()) {
+                    err = "unknown selector modifier: ${fop}".clone()
+                    continue
+                }
+                let vals = split_values(val.clone())
+                let g = mut_rule.groups.len()
+                mut_rule.groups[g - 1u64].sels.push(SigmaSel { field: fkey.clone(), op: fop.clone(), values: vals })
+                cur_field = fkey.clone()
+                cur_op = fop.clone()
+                continue
+            }
+            // shallower indent inside detection: ignore (end of group)
+            continue
+        }
+
+        if ctx == "logsource" {
+            // category/product/service are accepted but not used for matching
+            continue
+        }
+        continue
+    }
+
+    // validation
+    if err.is_empty() {
+        if mut_rule.title.is_empty() {
+            err = "missing title".clone()
+        } else if mut_rule.cond.is_empty() {
+            err = "missing detection.condition".clone()
+        } else if mut_rule.groups.is_empty() {
+            err = "no selection blocks".clone()
+        } else if !valid_sev(mut_rule.severity.clone()) {
+            err = "unknown severity: ${mut_rule.severity}".clone()
+        }
+    }
+    // every selector needs at least one value
+    if err.is_empty() {
+        for g in mut_rule.groups {
+            for s in g.sels {
+                if s.values.is_empty() {
+                    err = "selector ${g.name}.${s.field} has no values".clone()
+                }
+                if !(err.is_empty()) {
+                    continue
+                }
+            }
+        }
+    }
+    // condition must reference existing groups (with optional wildcard prefix)
+    if err.is_empty() {
+        let ok = sigma_cond_refs_ok(mut_rule.cond.clone(), mut_rule.groups.clone())
+        if !ok {
+            err = "condition references unknown selection: ${mut_rule.cond}".clone()
+        }
+    }
+    if err.is_empty() {
+        (.Some(mut_rule), "".clone())
+    } else {
+        (.None, err)
+    }
+}
+
+/// Check that a condition references groups that exist: either an exact group
+/// name, "them", or a "prefix*" wildcard that matches at least one group.
+priv fn sigma_cond_refs_ok(cond: str, groups: Vec<SigmaGroup>) -> bool {
+    let c = cond.trim().clone()
+    if c == "them" {
+        return groups.len() > 0u64
+    }
+    if c.starts_with("1 of ") || c.starts_with("all of ") {
+        let rest = if c.starts_with("1 of ") { c[5u64..c.len()].clone() } else { c[7u64..c.len()].clone() }
+        let rest = rest.trim().clone()
+        if rest == "them" {
+            return groups.len() > 0u64
+        }
+        let prefix = if rest.ends_with("*") { rest[0u64..rest.len() - 1u64].clone() } else { rest.clone() }
+        for g in groups {
+            if g.name.starts_with(prefix.clone()) {
+                return true
+            }
+        }
+        return false
+    }
+    // "a and b and c": each token must be an exact group name
+    let parts = std.text.split(c, " and ")
+    for p in parts {
+        let t = p.trim().clone()
+        let found = false
+        for g in groups {
+            if g.name == t {
+                found = true
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    parts.len() > 0u64
+}
+
+// ---------------------------------------------------------------- matching
+
+/// EventData/scalar field value of a fact for sigma matching (original case).
+priv fn sigma_field_value(kind: str, attrs: str, field: str) -> Option<str> {
+    if field == "EventID" {
+        if kind.starts_with("win.evtx.") {
+            let eid = kind[9u64..kind.len()].clone()
+            let nid_ok: Option<i64> = try { .Some(std.num.parse_i64(eid)?) } catch { _ => .None }
+            if nid_ok is .Some(_) {
+                return .Some(eid)
+            }
+        }
+        return .None
+    }
+    if field == "Channel" || field == "Computer" || field == "Provider" {
+        let lower = std.text.ascii_lower_str(field.clone())
+        let s1 = attr_field(attrs.clone(), field.clone())
+        if s1 is .Some(_) {
+            return s1
+        }
+        return attr_field(attrs.clone(), lower)
+    }
+    pv(pairs_of(attrs.clone()), field.clone())
+}
+
+priv fn sigma_val_match(op: str, fval: str, v: str) -> bool {
+    let f = std.text.ascii_lower_str(fval.clone())
+    let want = std.text.ascii_lower_str(v.clone())
+    if op == "contains" {
+        return f.contains(want.clone())
+    }
+    if op == "startswith" {
+        return f.starts_with(want.clone())
+    }
+    if op == "endswith" {
+        return f.ends_with(want.clone())
+    }
+    // eq: also allow numeric compare (EventID: 7045 stored as "7045")
+    if f == want {
+        return true
+    }
+    false
+}
+
+priv fn sigma_sel_match(kind: str, attrs: str, s: SigmaSel) -> bool {
+    match sigma_field_value(kind.clone(), attrs.clone(), s.field.clone()) {
+        .Some(v) => {
+            for want in s.values {
+                if sigma_val_match(s.op.clone(), v.clone(), want.clone()) {
+                    return true
+                }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+priv fn sigma_group_match(kind: str, attrs: str, g: SigmaGroup) -> bool {
+    for s in g.sels {
+        if !sigma_sel_match(kind.clone(), attrs.clone(), s) {
+            return false
+        }
+    }
+    g.sels.len() > 0u64
+}
+
+/// Evaluate the condition of a rule against one fact.
+pub fn sigma_rule_matches(r: SigmaRule, kind: str, attrs: str) -> bool {
+    let c = r.cond.trim().clone()
+    if c == "them" {
+        for g in r.groups {
+            if sigma_group_match(kind.clone(), attrs.clone(), g) {
+                return true
+            }
+        }
+        return false
+    }
+    if c.starts_with("1 of ") || c.starts_with("all of ") {
+        let any = c.starts_with("1 of ")
+        let rest = if any { c[5u64..c.len()].clone() } else { c[7u64..c.len()].clone() }
+        let rest = rest.trim().clone()
+        if rest == "them" {
+            for g in r.groups {
+                let m = sigma_group_match(kind.clone(), attrs.clone(), g)
+                if any && m {
+                    return true
+                }
+                if !any && !m {
+                    return false
+                }
+            }
+            return !any || r.groups.len() > 0u64
+        }
+        let prefix = if rest.ends_with("*") { rest[0u64..rest.len() - 1u64].clone() } else { rest.clone() }
+        let matched_any = false
+        let all_ok = true
+        for g in r.groups {
+            if !g.name.starts_with(prefix.clone()) {
+                continue
+            }
+            let m = sigma_group_match(kind.clone(), attrs.clone(), g)
+            if any && m {
+                return true
+            }
+            if !any {
+                matched_any = true
+                if !m {
+                    all_ok = false
+                }
+            }
+        }
+        if any {
+            return false
+        }
+        return matched_any && all_ok
+    }
+    // "sel_a and sel_b" or a bare "sel"
+    let parts = std.text.split(c, " and ")
+    for p in parts {
+        let t = p.trim().clone()
+        let hit = false
+        for g in r.groups {
+            if g.name == t {
+                if sigma_group_match(kind.clone(), attrs.clone(), g) {
+                    hit = true
+                }
+            }
+        }
+        if !hit {
+            return false
+        }
+    }
+    parts.len() > 0u64
+}
+
+// ------------------------------------------------------- loading from disk
+
+/// Load Sigma YAML rules from a directory (recursively, *.yml / *.yaml).
+pub fn sigma_load_dir(dir: str) -> SigmaLoad needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out = SigmaLoad { rules: Vec.new(), errs: Vec.new() }
+    let files = walk_files(dir)?
+    for f in files {
+        if !(f.ends_with(".yml") || f.ends_with(".yaml")) {
+            continue
+        }
+        let text = std.sys.Fs.read_text(f.clone())?
+        let (r, err) = sigma_parse_yaml(text)
+        match r {
+            .Some(rule) => out.rules.push(rule),
+            .None => out.errs.push(SigmaErr { file: f.clone(), msg: err.clone() }),
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------ run on facts
+
+pub struct SigmaRun {
+    pub added: u64
+    pub matched: u64
+}
+
+/// Match loaded sigma rules over all EVTX facts and insert findings.
+/// rule name in findings: `sigma@0.1.0/<id>`, dedup via finding_add (rule,title).
+pub fn sigma_run(rules: Vec<SigmaRule>) -> SigmaRun needs { sql.Db } fails { sql.Error } {
+    let facts = sql"SELECT id, kind, attrs, COALESCE(time_ns, 0) AS time_ns FROM facts WHERE kind LIKE 'win.evtx.%' AND kind != 'win.evtx.record' ORDER BY time_ns".query_as<SigFact>()?
+    let res = SigmaRun { added: 0u64, matched: 0u64 }
+    let mut_res = res
+    for r in rules {
+        let rid = if r.id.is_empty() { r.title.clone() } else { r.id.clone() }
+        let rule_name = "sigma@0.1.0/${rid}".clone()
+        let mut_ids = std.bytes.Bytes.new()
+        let mut_first: i64 = 0i64
+        let mut_cnt: u64 = 0u64
+        let mut_attack = std.bytes.Bytes.new()
+        let first_attack = "".clone()
+        for f in facts {
+            if sigma_rule_matches(r, f.kind.clone(), f.attrs.clone()) {
+                mut_cnt += 1u64
+                if mut_cnt == 1u64 {
+                    mut_first = f.time_ns
+                    first_attack = sigma_attack_of(r.tags.clone())
+                }
+                if mut_cnt <= 20u64 {
+                    if mut_ids.len() > 0u64 {
+                        mut_ids.push_str(",")
+                    }
+                    mut_ids.push_str("${f.id}")
+                }
+            }
+        }
+        if mut_cnt > 0u64 {
+            mut_res.matched += 1u64
+            let mut_fj = std.bytes.Bytes.new()
+            mut_fj.push_str("[")
+            mut_fj.push_str((mut_ids.to_str() ?? "").clone())
+            mut_fj.push_str("]")
+            let sev = if r.severity == "informational" { "info".clone() } else { r.severity.clone() }
+            let title = if mut_cnt > 1u64 { "${r.title} x${mut_cnt}" } else { r.title.clone() }
+            let aj = if first_attack.is_empty() { "[]".clone() } else { first_attack.clone() }
+            if finding_add(sev, title, aj, rule_name, (mut_fj.to_str() ?? "").clone(), mut_first)? {
+                mut_res.added += 1u64
+            }
+        }
+    }
+    res
+}
+
+/// Extract ATT&CK technique ids from tags like `attack.t1059` into a JSON array.
+priv fn sigma_attack_of(tags: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    let first = true
+    for t in tags {
+        if t.starts_with("attack.t") && t.len() > 8u64 {
+            if !first {
+                out.push_str(",")
+            }
+            first = false
+            let tech = t[7u64..t.len()].clone()
+            let up = sigma_upper(tech.clone())
+            out.push_str("\"${up}\"")
+        }
+    }
+    out.push_str("]")
+    (out.to_str() ?? "[]").clone()
+}
+
+priv fn sigma_upper(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 'a' && c <= 'z' {
+            out.push_byte(c - 32u8)
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    (out.to_str() ?? "").clone()
+}
+
+test "sigma yaml parse: valid rule with contains" {
+    let y = "title: Susp service\nid: 9e4-1\nstatus: experimental\nseverity: high\ndescription: enc powershell\nlogsource:\n    category: service_install\ndetection:\n    sel_path:\n        ImagePath|contains: ' -enc '\n        ImagePath|contains: 'hidden'\n    cond: sel_path\ntags:\n    - attack.t1059\n    - attack.execution\n"
+    let (r, err) = sigma_parse_yaml(y.clone())
+    assert err == ""
+    let rule = match r {
+        .Some(x) => x,
+        .None => SigmaRule { id: "".clone(), title: "".clone(), status: "".clone(), severity: "".clone(), description: "".clone(), tags: Vec.new(), groups: Vec.new(), cond: "".clone() },
+    }
+    assert rule.title == "Susp service"
+    assert rule.severity == "high"
+    assert rule.groups.len() == 1u64
+    assert rule.groups[0u64].sels.len() == 2u64
+    assert rule.groups[0u64].sels[0u64].op == "contains"
+    assert rule.groups[0u64].sels[0u64].values[0u64] == "-enc"
+    assert rule.tags.len() == 2u64
+}
+
+test "sigma yaml parse: bad condition ref" {
+    let y = "title: T\nid: x\nseverity: high\ndetection:\n    sel:\n        EventID: 1102\n    cond: nope\n"
+    let (r, err) = sigma_parse_yaml(y.clone())
+    assert r is .None
+    assert err.contains("unknown selection")
+}
+
+test "sigma yaml parse: missing condition" {
+    let y = "title: T\nid: x\nseverity: high\ndetection:\n    sel:\n        EventID: 1102\n"
+    let (r, err) = sigma_parse_yaml(y.clone())
+    assert r is .None
+    assert err == "missing detection.condition"
+}
+
+test "sigma matching: condition all of / 1 of on synthetic attrs" {
+    let y = "title: Clear log\nid: c1\nseverity: high\ndetection:\n    sel_id:\n        EventID: 1102\n    sel_ch:\n        Channel: Security\n    cond: all of sel*\ntags:\n    - attack.t1070.001\n"
+    let (r, err) = sigma_parse_yaml(y.clone())
+    assert err == ""
+    let rule = match r {
+        .Some(x) => x,
+        .None => SigmaRule { id: "".clone(), title: "".clone(), status: "".clone(), severity: "".clone(), description: "".clone(), tags: Vec.new(), groups: Vec.new(), cond: "".clone() },
+    }
+    let attrs = "{\"record_id\":5,\"channel\":\"Security\",\"computer\":\"DC01\",\"data\":[{\"n\":\"SubjectUserName\",\"v\":\"admin\"}]}"
+    assert sigma_rule_matches(rule, "win.evtx.1102".clone(), attrs.clone()) == true
+    assert sigma_rule_matches(rule, "win.evtx.4624".clone(), attrs.clone()) == false
+    let attrs2 = "{\"record_id\":6,\"channel\":\"System\",\"computer\":\"DC01\",\"data\":[]}"
+    assert sigma_rule_matches(rule, "win.evtx.1102".clone(), attrs2.clone()) == false
+}
+
+test "sigma matching: contains over EventData value" {
+    let y = "title: Susp svc\nid: s1\nseverity: critical\ndetection:\n    sel:\n        EventID: 7045\n        ImagePath|contains: ' -enc '\n    cond: sel\n"
+    let (r, err) = sigma_parse_yaml(y.clone())
+    assert err == ""
+    let rule = match r {
+        .Some(x) => x,
+        .None => SigmaRule { id: "".clone(), title: "".clone(), status: "".clone(), severity: "".clone(), description: "".clone(), tags: Vec.new(), groups: Vec.new(), cond: "".clone() },
+    }
+    let attrs = "{\"data\":[{\"n\":\"ServiceName\",\"v\":\"Svc\"},{\"n\":\"ImagePath\",\"v\":\"C:\\\\Windows\\\\System32\\\\cmd.exe -enc AAAA\"}]}"
+    assert sigma_rule_matches(rule, "win.evtx.7045".clone(), attrs.clone()) == true
+    let attrs2 = "{\"data\":[{\"n\":\"ImagePath\",\"v\":\"C:\\\\Windows\\\\System32\\\\svchost.exe\"}]}"
+    assert sigma_rule_matches(rule, "win.evtx.7045".clone(), attrs2.clone()) == false
+    let a = sigma_attack_of(rule.tags.clone())
+    assert a == "[]"
+}

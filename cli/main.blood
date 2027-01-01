@@ -3,7 +3,7 @@ namespace forse.cli
 
 pub const FORSE_VERSION: str = "0.1.0"
 
-const USAGE: str = "usage:\n  forse new <case-dir>\n  forse add <case-dir> <path>... [--host NAME]\n  forse analyze <case-dir>\n  forse status <case-dir>\n  forse facts <case-dir> [--kind KIND] [--limit N]\n  forse entities <case-dir> [--kind KIND] [--limit N]\n  forse edges <case-dir> [--limit N]\n  forse findings <case-dir> [--severity SEV] [--limit N]\n  forse timeline <case-dir> [--limit N] [--kind K] [--since ISO]\n  forse graph <case-dir> [--format json|dot]\n  forse vectors <case-dir> [--limit N]\n  forse report <case-dir> [-o out.html]\n  forse mem <case-dir> <dump>\n  forse version"
+const USAGE: str = "usage:\n  forse new <case-dir>\n  forse add <case-dir> <path>... [--host NAME]\n  forse analyze <case-dir>\n  forse status <case-dir>\n  forse facts <case-dir> [--kind KIND] [--limit N]\n  forse entities <case-dir> [--kind KIND] [--limit N]\n  forse edges <case-dir> [--limit N]\n  forse findings <case-dir> [--severity SEV] [--limit N]\n  forse timeline <case-dir> [--limit N] [--kind K] [--since ISO]\n  forse graph <case-dir> [--format json|dot]\n  forse vectors <case-dir> [--limit N]\n  forse report <case-dir> [-o out.html]\n  forse rules <case-dir> [--dir RULES_DIR]\n  forse rules --check RULES_DIR\n  forse mem <case-dir> <dump>\n  forse mem-vad <case-dir> <dump>\n  forse version"
 
 @derive(Copy, Eq, Show)
 pub enum CliError {
@@ -30,7 +30,9 @@ priv fn dispatch(cmd: str, argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.
         "graph" => cmd_graph(argv)?,
         "vectors" => cmd_vectors(argv)?,
         "report" => cmd_report(argv)?,
+        "rules" => cmd_rules(argv)?,
         "mem" => cmd_mem(argv)?,
+        "mem-vad" => cmd_mem_vad(argv)?,
         "version" | "--version" => {
             say("forse ${FORSE_VERSION}")
             0u8
@@ -135,6 +137,35 @@ priv fn cmd_add(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
                         "error",
                         "no readable NTFS volume (MBR partitions: ${vols})",
                     )?
+                    // no NTFS -> try an ext2/3/4 volume (Linux image) and carve
+                    // /var/log, /etc, /root, /home artifacts
+                    let (efiles, efacts): (u64, u64) = try {
+                        forse.core.ingest_ext_image(f, sha, eid, host)?
+                    } catch {
+                        _ => (0u64, 0u64),
+                    }
+                    if efiles > 0u64 || efacts > 0u64 {
+                        say("ext: files ${efiles}, facts ${efacts}")
+                    } else {
+                        let _ = forse.core.insert_coverage(
+                            eid,
+                            "fs.ext4@0.1.0",
+                            "error",
+                            "no readable ext2/3/4 volume either",
+                        )?
+                    }
+                }
+            } else if det.format is forse.core.Format.Unknown {
+                // raw ext2/3/4 volume (no MBR): carve Linux artifacts when the
+                // superblock magic 0xEF53 is present
+                let (efiles, efacts): (u64, u64) = try {
+                    forse.core.ingest_ext_image(f, sha, eid, host)?
+                } catch {
+                    _ => (0u64, 0u64),
+                }
+                if efiles > 0u64 || efacts > 0u64 {
+                    let _ = forse.core.insert_coverage(eid, "fs.ext4@0.1.0", "ok", "files=${efiles} facts=${efacts}")?
+                    say("ext: files ${efiles}, facts ${efacts}")
                 }
             } else if det.format is forse.core.Format.Pcapng {
                 let bytes = std.sys.Fs.read(f)?
@@ -248,6 +279,34 @@ priv fn cmd_mem(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
     0u8
 }
 
+/// `forse mem-vad <case-dir> <dump>`: VAD walk + injected-memory facts + rule.
+priv fn cmd_mem_vad(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sql.Db } fails { std.sys.IoError, std.Malformed, std.json.Bad, sql.Error, CliError } {
+    if argv.len() < 3u64 {
+        fail CliError.Usage
+    }
+    let dir = argv[1u64].clone()
+    if !(forse.core.manifest_exists(dir)?) {
+        fail CliError.NotACase
+    }
+    forse.core.init_schema()?
+    let (sha, _size) = forse.core.sha256_file(argv[2u64].clone())?
+    let data = std.sys.Fs.read(argv[2u64].clone())?
+    let inserted = forse.core.ingest_mem_vads(data.view_of(), sha, 0i64)?
+    let procs = forse.core.mem_scan_processes(data.view_of())
+    let dtb: u64 = if procs.len() > 0u64 { procs[0].dtb } else { 0u64 }
+    let vads = forse.core.mem_dedup_vads_pub(forse.core.mem_scan_vads(data.view_of(), dtb, procs))
+    let inj = forse.core.mem_vad_injections(data.view_of(), procs, vads)
+    let stats = forse.core.run_rules()?
+    say("mem-vad: total ${vads.len()}, facts inserted ${inserted}, rwx-private candidates ${inj.len()}, findings ${stats.findings} (rules ${stats.rules})")
+    let mut_i: u64 = 0u64
+    while mut_i < inj.len() {
+        let v = inj[mut_i]
+        say("  candidate pid ${v.pid} ${v.start_va}-${v.end_va} ${v.protection} commit ${v.commit}")
+        mut_i += 1u64
+    }
+    0u8
+}
+
 priv fn cmd_facts(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sql.Db } fails { std.sys.IoError, std.Malformed, std.json.Bad, sql.Error, CliError } {
     if argv.len() < 2u64 {
         fail CliError.Usage
@@ -336,6 +395,8 @@ priv fn cmd_analyze(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     say("analyze: prefetch facts ${sp.facts_scanned}, new entities ${sp.entities}, new edges ${sp.edges}")
     let sb = forse.core.analyze_browser()?
     say("analyze: browser facts ${sb.facts_scanned}, new entities ${sb.entities}, new edges ${sb.edges}")
+    let sl = forse.core.analyze_linux()?
+    say("analyze: linux facts ${sl.facts_scanned}, new entities ${sl.entities}, new edges ${sl.edges}")
     let rs = forse.core.run_rules()?
     say("rules: ${rs.rules} rules, new findings ${rs.findings}")
     let nv = forse.core.build_vectors()?
@@ -642,6 +703,57 @@ priv fn cmd_report(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
     0u8
 }
 
+/// Load sigma YAML rules from a directory (recursively) and match them over
+/// the case's EVTX facts, inserting findings. Default rules dir: ./rules/
+/// relative to the case directory's parent (falls back to cwd).
+priv fn cmd_rules(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sql.Db } fails { std.sys.IoError, std.Malformed, std.json.Bad, sql.Error, CliError } {
+    // forms:
+    //   forse rules --check <dir>
+    //   forse rules <case-dir> [--dir RULES_DIR]
+    if argv.len() >= 3u64 && argv[1u64] == "--check" {
+        let rd = argv[2u64].clone()
+        let loaded = forse.core.sigma_load_dir(rd.clone())?
+        say("sigma rules parsed: ${loaded.rules.len()} ok, errors ${loaded.errs.len()}")
+        for e in loaded.errs {
+            say("error ${e.file}: ${e.msg}")
+        }
+        return if loaded.errs.len() > 0u64 { 1u8 } else { 0u8 }
+    }
+    if argv.len() < 2u64 {
+        fail CliError.Usage
+    }
+    let dir = argv[1u64].clone()
+    let rules_dir: Option<str> = .None
+    let i: u64 = 2u64
+    while i < argv.len() {
+        if argv[i] == "--dir" && i + 1u64 < argv.len() {
+            rules_dir = .Some(argv[i + 1u64].clone())
+            i += 2u64
+        } else {
+            fail CliError.Usage
+        }
+    }
+    if !(forse.core.manifest_exists(dir)?) {
+        fail CliError.NotACase
+    }
+    forse.core.init_schema()?
+    let rd: str = match rules_dir {
+        .Some(x) => x,
+        .None => "rules".clone(),
+    }
+    let loaded = forse.core.sigma_load_dir(rd.clone())?
+    for e in loaded.errs {
+        say("warn: ${e.file}: ${e.msg}")
+    }
+    if loaded.rules.len() == 0u64 {
+        say("no valid sigma rules in ${rd}")
+        return 1u8
+    }
+    let res = forse.core.sigma_run(loaded.rules)?
+    say("sigma: ${loaded.rules.len()} rules, matched ${res.matched}, new findings ${res.added}")
+    0u8
+}
+
 /// Create the case directory and manifest if missing; returns true when created.
 priv fn prep_case(dir: str) -> bool needs { std.sys.Fs, std.sys.Clock, sql.Db } fails { std.sys.IoError, std.Malformed, std.json.Bad, sql.Error } {
     forse.core.ensure_case_dirs(dir)?
@@ -676,6 +788,26 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
         return 2u8
     }
     let dir = argv[1u64].clone()
+    // `forse rules --check DIR` does not need a case database.
+    if cmd == "rules" && dir == "--check" {
+        if argv.len() < 3u64 {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2u8
+        }
+        provide { std.sys.Host } {
+            let rd = argv[2u64].clone()
+            let loaded: forse.core.SigmaLoad = try {
+                forse.core.sigma_load_dir(rd.clone())?
+            } catch {
+                _ => forse.core.SigmaLoad { rules: Vec.new(), errs: Vec.new() },
+            }
+            std.sys.Stdio.write_out("sigma rules parsed: ${loaded.rules.len()} ok, errors ${loaded.errs.len()}\n") ?? ()
+            for e in loaded.errs {
+                std.sys.Stdio.write_out("error ${e.file}: ${e.msg}\n") ?? ()
+            }
+            return if loaded.errs.len() > 0u64 { 1u8 } else { 0u8 }
+        }
+    }
     provide { std.sys.Host } {
         let ready: bool = if cmd == "new" || cmd == "add" {
             try {

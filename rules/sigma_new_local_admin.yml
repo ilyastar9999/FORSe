@@ -1,0 +1,21 @@
+title: New Local Admin Added to Built-in Administrators Group
+id: sigma_new_local_admin
+status: experimental
+description: >
+  A member was added to the local built-in Administrators group (S-1-5-32-544).
+references:
+  - https://attack.mitre.org/techniques/T1098/
+author: FORSe
+date: 2027/01/01
+logsource:
+    product: windows
+    service: security
+detection:
+    selection:
+        EventID: 4732
+        TargetSid: S-1-5-32-544
+    condition: selection
+tags:
+    - attack.t1098
+    - attack.persistence
+level: high

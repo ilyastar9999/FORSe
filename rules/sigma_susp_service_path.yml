@@ -1,0 +1,26 @@
+title: Suspicious Service Installation (encoded powershell in ImagePath)
+id: sigma_susp_service_path
+status: experimental
+description: >
+  Service installed with an encoded PowerShell command line or hidden window
+  in the binary path — typical lateral-movement persistence.
+references:
+  - https://attack.mitre.org/techniques/T1543/003/
+author: FORSe
+date: 2027/01/01
+logsource:
+    product: windows
+    service: system
+detection:
+    sel_enc:
+        EventID: 7045
+        ImagePath|contains: ' -enc '
+    sel_hidden:
+        EventID: 7045
+        ImagePath|contains: 'hidden'
+        ImagePath|contains: 'powershell'
+    condition: 1 of sel_*
+tags:
+    - attack.t1543.003
+    - attack.persistence
+level: high

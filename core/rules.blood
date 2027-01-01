@@ -545,6 +545,260 @@ pub fn rule_shimcache_suspicious() -> u64 needs { sql.Db } fails { sql.Error } {
     n
 }
 
+/// Rule: SSH bruteforce — 5+ failed password attempts from one IP within an hour.
+priv fn rule_linux_ssh_bruteforce() -> u64 needs { sql.Db } fails { sql.Error } {
+    let n: u64 = 0u64
+    let facts = sql"SELECT id, attrs, COALESCE(time_ns, 0) AS time_ns, '' AS channel FROM facts WHERE kind = 'linux.auth.ssh' ORDER BY time_ns".query_as<UsnRFact>()?
+    let ips: Vec<str> = Vec.new()
+    let times: Vec<i64> = Vec.new()
+    let ids: Vec<i64> = Vec.new()
+    for f in facts {
+        let result = attr_field(f.attrs.clone(), "result".clone()) ?? "".clone()
+        if result != "failed" {
+            continue
+        }
+        let ip = attr_field(f.attrs.clone(), "ip".clone()) ?? "".clone()
+        if ip.is_empty() || ip == "-" || ip == "127.0.0.1" {
+            continue
+        }
+        ips.push(ip.clone())
+        times.push(f.time_ns)
+        ids.push(f.id)
+    }
+    let HOUR: i64 = 3600000000000i64
+    let i: u64 = 0u64
+    let done: Vec<str> = Vec.new()
+    while i < ips.len() {
+        let ip = ips[i].clone()
+        if index_of(done.clone(), ip.clone()) is .Some(_) {
+            i += 1u64
+            continue
+        }
+        // sliding hour window over this ip's failures (facts are time-ordered)
+        let mut_best = 0u64
+        let mut_a: u64 = i
+        while mut_a < ips.len() && ips[mut_a] == ip {
+            let lo = times[mut_a]
+            let mut_cnt = 0u64
+            let mut_b = mut_a
+            while mut_b < ips.len() && ips[mut_b] == ip && times[mut_b] - lo <= HOUR {
+                mut_cnt += 1u64
+                mut_b += 1u64
+            }
+            if mut_cnt > mut_best {
+                mut_best = mut_cnt
+            }
+            mut_a += 1u64
+        }
+        let mut_n = 0u64
+        let mut_j: u64 = i
+        while mut_j < ips.len() && ips[mut_j] == ip {
+            mut_n += 1u64
+            mut_j += 1u64
+        }
+        let _ = done.push(ip.clone())
+        if mut_best >= 5u64 {
+            let best = mut_best
+            let total = mut_n
+            let title = "SSH brute force from ${ip}: ${best} failures in an hour (${total} total)"
+            let fj = "[${ids[i]}]"
+            if finding_add("medium".clone(), title, "[\"T1110\"]".clone(), "corr.linux_ssh_bruteforce".clone(), fj, times[i])? {
+                n += 1u64
+            }
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Rule: /etc/passwd entry with uid 0 that is not root.
+priv fn rule_linux_extra_uid0() -> u64 needs { sql.Db } fails { sql.Error } {
+    let facts = sql"SELECT id, attrs, 0 AS time_ns, '' AS channel FROM facts WHERE kind = 'linux.passwd.entry' ORDER BY id".query_as<UsnRFact>()?
+    let n: u64 = 0u64
+    for f in facts {
+        let user = attr_field(f.attrs.clone(), "user".clone()) ?? "".clone()
+        let uid = attr_i64(f.attrs.clone(), "uid".clone()) ?? -1i64
+        if uid == 0i64 && user != "root" && !user.is_empty() {
+            let title = "passwd entry with uid 0: ${user}"
+            let fj = "[${f.id}]"
+            if finding_add("high".clone(), title, "[\"T1098\"]".clone(), "corr.linux_extra_uid0".clone(), fj, 0i64)? {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
+/// Rule: accepted ssh from an IP not seen before (per user, per evidence file).
+priv fn rule_linux_auth_new_ip() -> u64 needs { sql.Db } fails { sql.Error } {
+    let facts = sql"SELECT evidence_id, id, attrs, COALESCE(time_ns, 0) AS time_ns, '' AS channel FROM facts WHERE kind = 'linux.auth.ssh' ORDER BY time_ns, id".query_as<SshRFact>()?
+    let n: u64 = 0u64
+    // key = evidence|user -> seen ip prefixes; sequential over time-ordered facts
+    let keys: Vec<str> = Vec.new()
+    let seen: Vec<str> = Vec.new()
+    let acc_keys: Vec<str> = Vec.new()
+    let acc_n: Vec<u64> = Vec.new()
+    for f in facts {
+        let user = attr_field(f.attrs.clone(), "user".clone()) ?? "".clone()
+        let ip = attr_field(f.attrs.clone(), "ip".clone()) ?? "".clone()
+        let result = attr_field(f.attrs.clone(), "result".clone()) ?? "".clone()
+        if user.is_empty() || ip.is_empty() || ip == "-" || ip == "127.0.0.1" {
+            continue
+        }
+        let k = "${f.evidence_id}|${user}"
+        let known = seen.contains("${k}|${ip}")
+        if !known {
+            seen.push("${k}|${ip}")
+            if result == "ok" {
+                let before = acc_keys.contains(k.clone())
+                if !before {
+                    // first accepted login from a fresh ip for this user/file
+                    let hostname = attr_field(f.attrs.clone(), "host".clone()) ?? "unknown".clone()
+                    let is_local = is_private_ip(ip.clone())
+                    let sev = if is_local { "low".clone() } else { "medium".clone() }
+                    let title = "ssh accepted for ${user} from new ip ${ip} (${hostname})"
+                    let fj = "[${f.id}]"
+                    if finding_add(sev, title, "[\"T1078\"]".clone(), "corr.linux_auth_accepted_from_new_ip".clone(), fj, f.time_ns)? {
+                        n += 1u64
+                    }
+                }
+            }
+        }
+        // accepted-marker increments after the check (one flag per key)
+        if result == "ok" {
+            if !acc_keys.contains(k.clone()) {
+                acc_keys.push(k.clone())
+                acc_n.push(1u64)
+            } else {
+                if !acc_n.contains(2u64) {
+                    // keep first flag; later accepted logins don't re-fire
+                }
+            }
+        }
+    }
+    n
+}
+
+/// Rule: process injection via VAD (T1055). Private PAGE_EXECUTE_READWRITE
+/// VADs with committed, non-empty first page in a non-whitelisted process
+/// that also has a command line (mem.win.cmdline present).
+pub fn rule_mem_injected_vad() -> u64 needs { sql.Db } fails { sql.Error } {
+    let facts = sql"SELECT id, attrs, COALESCE(time_ns, 0) AS time_ns FROM facts WHERE kind = 'mem.win.vad' ORDER BY id".query_as<UsnRFact>()?
+    let n: u64 = 0u64
+    // per-pid counters and per-pid image/cmdline presence
+    let pids: Vec<i64> = Vec.new()
+    let imgs: Vec<str> = Vec.new()
+    let has_cmd: Vec<i64> = Vec.new()
+    let mut_count: Vec<i64> = Vec.new()
+    let mut_i: u64 = 0u64
+    while mut_i < facts.len() {
+        let f = facts[mut_i]
+        let pid = attr_i64(f.attrs.clone(), "pid".clone()) ?? 0i64
+        if pid == 0i64 {
+            mut_i += 1u64
+            continue
+        }
+        // find or create the per-pid slot
+        let mut_slot: u64 = 0u64
+        let mut_found = false
+        let mut_k: u64 = 0u64
+        while mut_k < pids.len() {
+            if pids[mut_k] == pid {
+                mut_slot = mut_k
+                mut_found = true
+                break
+            }
+            mut_k += 1u64
+        }
+        if !mut_found {
+            pids.push(pid)
+            imgs.push("".clone())
+            has_cmd.push(0i64)
+            mut_count.push(0i64)
+            mut_slot = pids.len() - 1u64
+        }
+        let idx = mut_slot
+        // the VAD facts that reach this rule function are already filtered by
+        // the producer (ingest sets mem.win.vad for every VAD); apply the
+        // RWX/private/commit filter here
+        let prot = attr_field(f.attrs.clone(), "protection".clone()) ?? "".clone()
+        let privm = attr_i64(f.attrs.clone(), "private".clone()) ?? 0i64
+        let commit = attr_i64(f.attrs.clone(), "commit".clone()) ?? 0i64
+        if privm == 1i64 && prot == "PAGE_EXECUTE_READWRITE" && commit > 0i64 {
+            mut_count[idx] = mut_count[idx] + 1i64
+        }
+        mut_i += 1u64
+    }
+    // image names and cmdline presence
+    let ps = sql"SELECT id, attrs, COALESCE(time_ns, 0) AS time_ns FROM facts WHERE kind = 'mem.win.pslist' ORDER BY id".query_as<UsnRFact>()?
+    let cmds = sql"SELECT id, attrs, COALESCE(time_ns, 0) AS time_ns FROM facts WHERE kind = 'mem.win.cmdline' ORDER BY id".query_as<UsnRFact>()?
+    let mut_j: u64 = 0u64
+    while mut_j < pids.len() {
+        let pid = pids[mut_j]
+        let mut_k: u64 = 0u64
+        while mut_k < ps.len() {
+            if (attr_i64(ps[mut_k].attrs.clone(), "pid".clone()) ?? 0i64) == pid {
+                imgs[mut_j] = attr_field(ps[mut_k].attrs.clone(), "image".clone()) ?? "".clone()
+                break
+            }
+            mut_k += 1u64
+        }
+        mut_k = 0u64
+        while mut_k < cmds.len() {
+            if (attr_i64(cmds[mut_k].attrs.clone(), "pid".clone()) ?? 0i64) == pid {
+                has_cmd[mut_j] = 1i64
+                break
+            }
+            mut_k += 1u64
+        }
+        mut_j += 1u64
+    }
+    // emit findings: <= 32 RWX VADs per process, non-whitelisted image, has cmdline
+    let mut_e: u64 = 0u64
+    while mut_e < pids.len() {
+        let cnt = mut_count[mut_e]
+        if cnt == 0i64 || cnt > 32i64 {
+            mut_e += 1u64
+            continue
+        }
+        let img = imgs[mut_e].clone()
+        if mem_vad_whitelist(img.clone()) {
+            mut_e += 1u64
+            continue
+        }
+        if has_cmd[mut_e] != 1i64 {
+            mut_e += 1u64
+            continue
+        }
+        let pid = pids[mut_e]
+        let title = "private RWX memory regions in process ${img} (pid ${pid}): ${cnt} VAD"
+        // reference facts: first matching VAD of this pid
+        let mut_fid: i64 = 0i64
+        let mut_ft: i64 = 0i64
+        let mut_k: u64 = 0u64
+        while mut_k < facts.len() {
+            let f = facts[mut_k]
+            if (attr_i64(f.attrs.clone(), "pid".clone()) ?? 0i64) == pid {
+                let prot = attr_field(f.attrs.clone(), "protection".clone()) ?? "".clone()
+                let privm = attr_i64(f.attrs.clone(), "private".clone()) ?? 0i64
+                let commit = attr_i64(f.attrs.clone(), "commit".clone()) ?? 0i64
+                if privm == 1i64 && prot == "PAGE_EXECUTE_READWRITE" && commit > 0i64 {
+                    mut_fid = f.id
+                    mut_ft = f.time_ns
+                    break
+                }
+            }
+            mut_k += 1u64
+        }
+        let fj = "[${mut_fid}]"
+        if finding_add("high".clone(), title, "[\"T1055\"]".clone(), "corr.mem_injected_vad".clone(), fj, mut_ft)? {
+            n += 1u64
+        }
+        mut_e += 1u64
+    }
+    n
+}
+
 /// Run every correlation rule. Idempotent: existing (rule, title) pairs are skipped.
 pub fn run_rules() -> RuleStats needs { sql.Db } fails { sql.Error } {
     let n: u64 = 0u64
@@ -563,9 +817,13 @@ pub fn run_rules() -> RuleStats needs { sql.Db } fails { sql.Error } {
     n += rule_beacon_like_flow()?
     n += rule_logon_flow_match()?
     n += rule_mem_suspicious_cmdline()?
+    n += rule_mem_injected_vad()?
     n += rule_shimcache_suspicious()?
     n += rule_browser_executable_download()?
-    RuleStats { findings: n, rules: 17u64 }
+    n += rule_linux_ssh_bruteforce()?
+    n += rule_linux_extra_uid0()?
+    n += rule_linux_auth_new_ip()?
+    RuleStats { findings: n, rules: 20u64 }
 }
 
 /// Executable downloads through the browser (Chrome/Edge History DB):
@@ -621,4 +879,13 @@ test "private ip classifier" {
     assert is_private_ip("8.8.8.8") == false
     assert is_private_ip("127.0.0.1") == true
     assert is_private_ip("-") == true
+}
+
+@derive(sql.Row)
+priv struct SshRFact {
+    evidence_id: i64
+    id: i64
+    attrs: str
+    time_ns: i64
+    channel: str
 }

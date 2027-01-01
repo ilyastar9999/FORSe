@@ -63,6 +63,14 @@ priv struct RCount {
     n: i64
 }
 
+@derive(sql.Row)
+priv struct RTimeline {
+    id: i64
+    kind: str
+    time_ns: i64
+    attrs: str
+}
+
 pub fn report_html() -> str needs { sql.Db } fails { sql.Error } {
     let out = std.bytes.Bytes.new()
     let c = counts()?
@@ -77,6 +85,7 @@ pub fn report_html() -> str needs { sql.Db } fails { sql.Error } {
     out.push_str("details{margin:6px 0}summary{cursor:pointer}</style></head><body>")
     out.push_str("<h1>FORSe case report</h1>")
     out.push_str("<p>evidence <b>${c.evidence}</b> · facts <b>${c.facts}</b> · entities <b>${c.entities}</b> · edges <b>${c.edges}</b> · findings <b>${c.findings}</b></p>")
+    out.push_str(report_header_counts()?)
 
     // findings
     out.push_str("<h2>Findings</h2>")
@@ -115,6 +124,9 @@ pub fn report_html() -> str needs { sql.Db } fails { sql.Error } {
         out.push_str("<tr><td>${e.id}</td><td>${e.format}</td><td>${e.size}</td><td><code>${short[0u64..16u64]}</code></td><td>${hesc(h)}</td><td>${hesc(pshort)}</td></tr>")
     }
     out.push_str("</table>")
+
+    // timeline
+    out.push_str(report_timeline()?)
 
     // fact kinds
     out.push_str("<h2>Facts by kind</h2><table><tr><th>kind</th><th>count</th></tr>")
@@ -165,4 +177,52 @@ test "report parse_id_list and hesc" {
     assert ids[0u64] == 12i64
     assert ids[2u64] == 33i64
     assert hesc("<a&b>") == "&lt;a&amp;b&gt;"
+}
+
+/// Header counters: findings by severity and facts by kind (compact badges).
+pub fn report_header_counts() -> str needs { sql.Db } fails { sql.Error } {
+    let out = std.bytes.Bytes.new()
+    let sev = sql"SELECT severity AS k, count(*) AS n FROM findings GROUP BY severity".query_as<RCount>()?
+    let kinds = sql"SELECT kind AS k, count(*) AS n FROM facts GROUP BY kind ORDER BY n DESC LIMIT 12".query_as<RCount>()?
+    out.push_str("<div style=\"display:flex;gap:24px;flex-wrap:wrap;margin:10px 0\">")
+    out.push_str("<div><b>findings by severity</b><br>")
+    if sev.len() == 0u64 {
+        out.push_str("<span style=\"color:#57606a\">none</span>")
+    }
+    for s in sev {
+        let cls = if s.k == "informational" { "info".clone() } else { s.k.clone() }
+        out.push_str("<span class=\"sev ${cls}\" style=\"margin-right:6px\">${s.k} × ${s.n}</span>")
+    }
+    out.push_str("</div>")
+    out.push_str("<div><b>top fact kinds</b><br>")
+    for k in kinds {
+        out.push_str("<code>${hesc(k.k.clone())}</code> × ${k.n} &nbsp;")
+    }
+    out.push_str("</div>")
+    out.push_str("</div>")
+    out.to_str() ?? ""
+}
+
+/// Timeline table: first 200 timed facts sorted by time with a one-line summary.
+pub fn report_timeline() -> str needs { sql.Db } fails { sql.Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<h2>Timeline</h2>")
+    let rows = sql"SELECT id, kind, COALESCE(time_ns, 0) AS time_ns, attrs FROM facts WHERE time_ns IS NOT NULL AND time_ns > 0 ORDER BY time_ns, id LIMIT 200".query_as<RTimeline>()?
+    if rows.len() == 0u64 {
+        out.push_str("<p>no timed facts</p>")
+        return (out.to_str() ?? "").clone()
+    }
+    out.push_str("<table><tr><th>time (UTC)</th><th>kind</th><th>summary</th></tr>")
+    for r in rows {
+        let ts = iso_utc(r.time_ns)
+        let sm = evtx_summary(r.attrs.clone())
+        let short = if sm.len() > 120u64 { sm[0u64..120u64].clone() } else { sm.clone() }
+        out.push_str("<tr><td><code>${ts}</code></td><td><code>${hesc(r.kind.clone())}</code></td><td>${hesc(short)}</td></tr>")
+    }
+    out.push_str("</table>")
+    let n = rows.len()
+    if n == 200u64 {
+        out.push_str("<p style=\"color:#57606a\">(first 200 events)</p>")
+    }
+    out.to_str() ?? ""
 }

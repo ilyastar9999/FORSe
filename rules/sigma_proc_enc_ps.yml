@@ -1,0 +1,25 @@
+title: Process Created with Encoded PowerShell Command Line
+id: sigma_proc_enc_ps
+status: experimental
+description: >
+  Process creation (4688/Sysmon 1) whose command line contains powershell with
+  -enc(odedcommand) or a hidden window flag.
+references:
+  - https://attack.mitre.org/techniques/T1059/001/
+author: FORSe
+date: 2027/01/01
+logsource:
+    product: windows
+    service: security
+detection:
+    sel_enc:
+        CommandLine|contains: 'powershell'
+        CommandLine|contains: ' -enc'
+    sel_hidden:
+        CommandLine|contains: 'powershell'
+        CommandLine|contains: '-w hidden'
+    condition: 1 of sel_*
+tags:
+    - attack.t1059.001
+    - attack.execution
+level: high

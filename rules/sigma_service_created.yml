@@ -1,0 +1,21 @@
+title: New Service Created (7045)
+id: sigma_service_created
+status: experimental
+description: >
+  A service was installed on the system (event 7045). Persistence vector;
+  correlate the ImagePath with suspicious content rules.
+references:
+  - https://attack.mitre.org/techniques/T1543/003/
+author: FORSe
+date: 2027/01/01
+logsource:
+    product: windows
+    service: system
+detection:
+    selection:
+        EventID: 7045
+    condition: selection
+tags:
+    - attack.t1543.003
+    - attack.persistence
+level: medium

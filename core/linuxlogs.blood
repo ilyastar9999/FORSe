@@ -1,0 +1,533 @@
+/// Linux log and account artifacts: syslog-style auth logs (auth.log/secure,
+/// classic "Mon DD HH:MM:SS host svc[pid]: msg" and RFC3339 syslog-ng lines) and
+/// /etc/passwd entries -> facts linux.auth.event / linux.auth.ssh / linux.passwd.entry.
+namespace forse.core
+
+pub const LINUXLOGS_PLUGIN: str = "linux.artifacts@0.1.0"
+
+// ---- structures -------------------------------------------------------------
+
+pub struct AuthLine {
+    /// RFC3339-derived or computed nanoseconds since epoch (0 when unknown).
+    pub ns: i64
+    pub host: str
+    pub svc: str
+    pub pid: u64
+    pub msg: str
+}
+
+pub struct SshLine {
+    pub user: str
+    pub ip: str
+    pub port: u64
+    pub method: str
+    /// true = Accepted, false = Failed.
+    pub ok: bool
+}
+
+pub struct PasswdEntry {
+    pub user: str
+    pub uid: u64
+    pub gid: u64
+    pub home: str
+    pub shell: str
+}
+
+// ---- helpers ----------------------------------------------------------------
+
+priv fn month_of(name: str) -> u8 {
+    let m: u8 = 1u8
+    let mut_m = m
+    while mut_m <= 12u8 {
+        if std.time.month_short(std.time.Month(mut_m)) == name {
+            return mut_m
+        }
+        mut_m += 1u8
+    }
+    0u8
+}
+
+/// Midnight-anchored day seconds -> Unix ns (multiplied by 1e9).
+priv fn day_to_ns(days: i64, h: u64, mi: u64, s: u64) -> i64 {
+    (days * 86400i64 + h.to_i64() * 3600i64 + mi.to_i64() * 60i64 + s.to_i64()) * 1000000000i64
+}
+
+/// syslog-ng / RFC3339-prefixed line: first token looks like `2025-03-10T13:45:02...`.
+priv fn is_rfc3339_prefix(tok: str) -> bool {
+    if tok.len() < 19u64 {
+        return false
+    }
+    let b = tok
+    // YYYY-MM-DDTHH:MM:SS
+    if b.byte(4u64) != 0x2du8 || b.byte(7u64) != 0x2du8 || b.byte(10u64) != 0x54u8 || b.byte(13u64) != 0x3au8 || b.byte(16u64) != 0x3au8 {
+        return false
+    }
+    let ok = true
+    ok
+}
+
+// ---- classic syslog header --------------------------------------------------
+
+/// Parse a classic syslog line "Mon DD HH:MM:SS host svc[pid]: msg" into an
+/// AuthLine. `year` comes from the ingest pass (current year + rollover).
+pub fn parse_auth_line(line: str, year: i32) -> Option<AuthLine> {
+    let t = line.trim()
+    if t.is_empty() {
+        return .None
+    }
+    // Syslog double-spaces single-digit days ("Feb  3"); split(" ") yields empty
+    // tokens — drop them instead of relying on fixed indices.
+    let raw = t.split(" ")
+    let parts: Vec<str> = Vec.new()
+    for tok in raw {
+        let s = tok.trim()
+        if !s.is_empty() {
+            parts.push(s.clone())
+        }
+    }
+    if parts.len() < 5u64 {
+        return .None
+    }
+    let mon = month_of(parts[0].trim())
+    if mon == 0u8 {
+        return .None
+    }
+    let dd_s = parts[1].trim()
+    // Day must be numeric and in range.
+    let dd = std.num.parse_u64(dd_s) ?? 0u64
+    if dd == 0u64 || dd > 31u64 {
+        return .None
+    }
+    let tparts = parts[2].trim().split(":")
+    if tparts.len() < 3u64 {
+        return .None
+    }
+    let h = std.num.parse_u64(tparts[0].trim()) ?? 0u64
+    let mi = std.num.parse_u64(tparts[1].trim()) ?? 0u64
+    let s = std.num.parse_u64(tparts[2].trim()) ?? 0u64
+    if h > 23u64 || mi > 59u64 || s > 60u64 {
+        return .None
+    }
+    let host = parts[3].trim().clone()
+    if host.is_empty() {
+        return .None
+    }
+    let svctok = parts[4].trim().clone()
+    let (svc, pid) = svc_pid_of(svctok)
+    // msg: everything after "svc:" — the colon belongs to the svc token.
+    let msg = rest_after(parts.len(), parts, 5u64)
+    let ns = day_ns_of(year, mon, dd, h, mi, s)
+    .Some(AuthLine { ns, host, svc, pid, msg })
+}
+
+/// RFC3339 (syslog-ng) line: "2025-03-10T13:45:02.123456+00:00 host svc[pid]: msg".
+pub fn parse_auth_line_rfc3339(line: str) -> Option<AuthLine> {
+    let t = line.trim()
+    let parts = t.split(" ")
+    if parts.len() < 4u64 {
+        return .None
+    }
+    let tok = parts[0].trim()
+    if !is_rfc3339_prefix(tok.clone()) {
+        return .None
+    }
+    let ns: i64 = try {
+        std.time.parse_rfc3339(tok.clone())?.ns
+    } catch {
+        _ => 0i64,
+    }
+    if ns == 0i64 {
+        return .None
+    }
+    let host = parts[1].trim().clone()
+    let svctok = parts[2].trim().clone()
+    let (svc, pid) = svc_pid_of(svctok)
+    let msg = rest_after(parts.len(), parts, 3u64)
+    .Some(AuthLine { ns, host, svc, pid, msg })
+}
+
+/// Split "sshd[1042]" into ("sshd", 1042); "sudo" -> ("sudo", 0).
+priv fn svc_pid_of(tok: str) -> (str, u64) {
+    let lb = std.bytes.find_byte(tok, 0u64, tok.len(), '[')
+    if lb == tok.len() {
+        return (tok.clone(), 0u64)
+    }
+    let rb = std.bytes.find_byte(tok, lb, tok.len(), ']')
+    if rb == tok.len() {
+        return (tok.clone(), 0u64)
+    }
+    let svc = tok[0u64..lb].clone()
+    let pid_s = tok[lb + 1u64..rb].clone()
+    let pid = std.num.parse_u64(pid_s.trim()) ?? 0u64
+    (svc, pid)
+}
+
+/// Join tokens `parts[from..]` back with single spaces.
+priv fn rest_after(n: u64, parts: Vec<str>, from: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let i = from
+    while i < n {
+        if i > from {
+            b.push_str(" ")
+        }
+        b.push_str(parts[i].trim())
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+/// Unix ns for a civil date/time; 0 for malformed dates.
+priv fn day_ns_of(year: i32, mon: u8, dd: u64, h: u64, mi: u64, s: u64) -> i64 {
+    if mon < 1u8 || mon > 12u8 || dd < 1u64 || dd > 31u64 {
+        return 0i64
+    }
+    let d: i64 = try {
+        let dd2 = std.time.date(year, std.time.Month(mon), std.time.Day(dd.to_u8()))?
+        std.time.days_from_civil(dd2)
+    } catch {
+        _ => 0i64,
+    }
+    if d == 0i64 {
+        return 0i64
+    }
+    day_to_ns(d, h, mi, s)
+}
+
+// ---- sshd message specifics -------------------------------------------------
+
+/// sshd specifics: "Accepted password for USER from IP port P ssh2",
+/// "Failed password for (invalid user) USER from IP port P ssh2",
+/// "Accepted publickey for USER from IP port P ssh2: ...",
+/// "session opened for user USER by (uid=0)".
+pub fn parse_ssh_msg(svc: str, msg: str) -> Option<SshLine> {
+    if svc != "sshd" {
+        return .None
+    }
+    let m = msg.trim()
+    let words = m.split(" ")
+    if words.len() < 2u64 {
+        return .None
+    }
+    let verb = words[0].trim().clone()
+    if verb == "session" {
+        // session opened for user X by ...
+        if words.len() >= 5u64 && words[1].trim() == "opened" && words[2].trim() == "for" {
+            let user = words[4].trim().clone()
+            return .Some(SshLine { user, ip: "".clone(), port: 0u64, method: "session".clone(), ok: true })
+        }
+        if words.len() >= 6u64 && words[1].trim() == "closed" && words[2].trim() == "for" {
+            let user = words[4].trim().clone()
+            return .Some(SshLine { user, ip: "".clone(), port: 0u64, method: "session".clone(), ok: true })
+        }
+        return .None
+    }
+    if verb != "Accepted" && verb != "Failed" {
+        return .None
+    }
+    if words.len() < 3u64 {
+        return .None
+    }
+    let method = words[1].trim().clone()
+    if method != "password" && method != "publickey" && method != "keyboard-interactive" && method != "none" {
+        return .None
+    }
+    let ok = verb == "Accepted"
+    // user index: "for [invalid user] USER from IP port P"
+    let mut_ui: u64 = 3u64
+    if words[3].trim() == "invalid" {
+        if words.len() < 6u64 {
+            return .None
+        }
+        mut_ui = 5u64
+    }
+    if mut_ui + 4u64 >= words.len() {
+        return .None
+    }
+    let user = words[mut_ui].trim().clone()
+    if words[mut_ui + 1u64].trim() != "from" {
+        return .None
+    }
+    let ip = words[mut_ui + 2u64].trim().clone()
+    let mut_port: u64 = 0u64
+    if words[mut_ui + 3u64].trim() == "port" {
+        mut_port = std.num.parse_u64(words[mut_ui + 4u64].trim()) ?? 0u64
+    }
+    .Some(SshLine { user, ip, port: mut_port, method, ok })
+}
+
+// ---- passwd -----------------------------------------------------------------
+
+/// /etc/passwd line: user:x:uid:gid:gecos:home:shell.
+pub fn parse_passwd_line(line: str) -> Option<PasswdEntry> {
+    let t = line.trim()
+    if t.is_empty() || t.starts_with("#") {
+        return .None
+    }
+    let f = t.split(":")
+    if f.len() < 7u64 {
+        return .None
+    }
+    let user = f[0].trim().clone()
+    if user.is_empty() {
+        return .None
+    }
+    let uid = std.num.parse_u64(f[2].trim()) ?? 0u64
+    let gid = std.num.parse_u64(f[3].trim()) ?? 0u64
+    .Some(PasswdEntry { user, uid, gid, home: f[5].trim().clone(), shell: f[6].trim().clone() })
+}
+
+// ---- ingest -----------------------------------------------------------------
+
+/// Ingest the text of one auth log file: one linux.auth.event per line, plus a
+/// linux.auth.ssh fact for sshd Accepted/Failed/session messages. Returns the
+/// number of inserted facts.
+pub fn ingest_authlog_text(text: str, sha: str, evidence_id: i64, host_hint: Option<str>, year: i32) -> u64 needs { sql.Db } fails { sql.Error } {
+    let mut_inserted: u64 = 0u64
+    let mut_year = year
+    let prev_month: u64 = 0u64
+    let mut_prev_month = prev_month
+    let n = text.len()
+    let mut_pos: u64 = 0u64
+    let mut_line: u64 = 0u64
+    while mut_pos < n {
+        let nl = std.bytes.find_byte(text, mut_pos, n, '\n')
+        let end = nl
+        let seg = if end > mut_pos { text[mut_pos..end] } else { text[mut_pos..n] }
+        let line = seg.clone()
+        mut_line += 1u64
+        mut_pos = if end >= n { n } else { end + 1u64 }
+        let a = parse_auth_line(line.clone(), mut_year)
+        let a2 = if a is .Some(_) {
+            a
+        } else {
+            parse_auth_line_rfc3339(line.clone())
+        }
+        match a2 {
+            .Some(al) => {
+                // year rollover: month decreased vs previous entry -> year + 1
+                if mut_prev_month != 0u64 && al.ns > 0i64 {
+                    // recompute with bumped year when the classic month dropped
+                    let mnow = classic_month_of(line.clone())
+                    if mnow != 0u64 && mnow < mut_prev_month {
+                        mut_year += 1
+                        let fixed = parse_auth_line(line.clone(), mut_year)
+                        match fixed {
+                            .Some(a3) => {
+                                emit_auth_fact(a3, sha.clone(), evidence_id, host_hint.clone(), mut_line)?
+                                mut_prev_month = classic_month_of(line.clone())
+                                mut_inserted += ssh_fact_if(sha.clone(), evidence_id, host_hint.clone(), a3, mut_line)?
+                                continue
+                            },
+                            .None => {},
+                        }
+                    }
+                    mut_prev_month = if mnow != 0u64 { mnow } else { mut_prev_month }
+                } else {
+                    let mnow = classic_month_of(line.clone())
+                    if mnow != 0u64 {
+                        mut_prev_month = mnow
+                    }
+                }
+                emit_auth_fact(al, sha.clone(), evidence_id, host_hint.clone(), mut_line)?
+                mut_inserted += ssh_fact_if(sha.clone(), evidence_id, host_hint.clone(), al, mut_line)?
+            },
+            .None => {},
+        }
+    }
+    mut_inserted
+}
+
+/// Month number of a classic syslog header (0 for RFC3339 lines).
+priv fn classic_month_of(line: str) -> u64 {
+    let t = line.trim()
+    let parts = t.split(" ")
+    if parts.is_empty() {
+        return 0u64
+    }
+    month_of(parts[0].trim()).to_u64()
+}
+
+priv fn emit_auth_fact(a: AuthLine, sha: str, evidence_id: i64, host_hint: Option<str>, line_no: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    let hostname = match host_hint {
+        .Some(h) => h.trim().clone(),
+        .None => a.host.clone(),
+    }
+    let attrs = "{\"host\":\"${jstr(hostname.clone())}\",\"log_host\":\"${jstr(a.host.clone())}\",\"svc\":\"${jstr(a.svc.clone())}\",\"pid\":${a.pid},\"msg\":\"${jstr(a.msg.clone())}\",\"time_ns\":${a.ns}}"
+    let loc = "linuxlogs:${sha}@line=${line_no}"
+    let key = fact_key(sha, loc.clone(), "linux.auth.event".clone(), LINUXLOGS_PLUGIN)
+    let t: Option<i64> = if a.ns > 0i64 { .Some(a.ns) } else { .None }
+    insert_fact(key, "linux.auth.event".clone(), evidence_id, loc, t, "source", LINUXLOGS_PLUGIN, attrs, 1.0f64)?
+}
+
+priv fn ssh_fact_if(sha: str, evidence_id: i64, host_hint: Option<str>, a: AuthLine, line_no: u64) -> u64 needs { sql.Db } fails { sql.Error } {
+    match parse_ssh_msg(a.svc.clone(), a.msg.clone()) {
+        .Some(s) => {
+            let hostname = match host_hint {
+                .Some(h) => h.trim().clone(),
+                .None => a.host.clone(),
+            }
+            let res = if s.ok { "ok".clone() } else { "failed".clone() }
+            let attrs = "{\"host\":\"${jstr(hostname.clone())}\",\"user\":\"${jstr(s.user.clone())}\",\"ip\":\"${jstr(s.ip.clone())}\",\"port\":${s.port},\"method\":\"${jstr(s.method.clone())}\",\"result\":\"${res}\"}"
+            let loc = "linuxlogs:${sha}@line=${line_no}"
+            let key = fact_key(sha, loc.clone(), "linux.auth.ssh".clone(), LINUXLOGS_PLUGIN)
+            let t: Option<i64> = if a.ns > 0i64 { .Some(a.ns) } else { .None }
+            if insert_fact(key, "linux.auth.ssh".clone(), evidence_id, loc, t, "source", LINUXLOGS_PLUGIN, attrs, 1.0f64)? {
+                1u64
+            } else {
+                0u64
+            }
+        },
+        .None => 0u64,
+    }
+}
+
+/// Ingest the text of an /etc/passwd file: one linux.passwd.entry fact per line.
+pub fn ingest_passwd_text(text: str, sha: str, evidence_id: i64, host_hint: Option<str>) -> u64 needs { sql.Db } fails { sql.Error } {
+    let mut_inserted: u64 = 0u64
+    let n = text.len()
+    let mut_pos: u64 = 0u64
+    let mut_line: u64 = 0u64
+    while mut_pos < n {
+        let nl = std.bytes.find_byte(text, mut_pos, n, '\n')
+        let end = nl
+        let seg = if end > mut_pos { text[mut_pos..end] } else { text[mut_pos..n] }
+        let line = seg.clone()
+        mut_line += 1u64
+        mut_pos = if end >= n { n } else { end + 1u64 }
+        match parse_passwd_line(line.clone()) {
+            .Some(p) => {
+                let hostname = match host_hint {
+                    .Some(h) => h.trim().clone(),
+                    .None => "unknown".clone(),
+                }
+                let is_uid0_extra = p.uid == 0u64 && p.user != "root"
+                let is_regular = p.uid >= 1000u64
+                let u0: i64 = if is_uid0_extra { 1i64 } else { 0i64 }
+                let reg: i64 = if is_regular { 1i64 } else { 0i64 }
+                let attrs = "{\"host\":\"${jstr(hostname.clone())}\",\"user\":\"${jstr(p.user.clone())}\",\"uid\":${p.uid},\"gid\":${p.gid},\"home\":\"${jstr(p.home.clone())}\",\"shell\":\"${jstr(p.shell.clone())}\",\"is_uid0_extra\":${u0},\"is_regular\":${reg}}"
+                let loc = "passwd:${sha}@line=${mut_line}"
+                let key = fact_key(sha, loc.clone(), "linux.passwd.entry".clone(), LINUXLOGS_PLUGIN)
+                if insert_fact(key, "linux.passwd.entry".clone(), evidence_id, loc, .None, "source", LINUXLOGS_PLUGIN, attrs, 1.0f64)? {
+                    mut_inserted += 1u64
+                }
+            },
+            .None => {},
+        }
+    }
+    mut_inserted
+}
+
+// ---- tests ------------------------------------------------------------------
+
+test "passwd parser" {
+    match parse_passwd_line("alice:x:1000:1000:Alice:/home/alice:/bin/bash") {
+        .Some(p) => {
+            assert p.user == "alice"
+            assert p.uid == 1000u64
+            assert p.gid == 1000u64
+            assert p.home == "/home/alice"
+            assert p.shell == "/bin/bash"
+        },
+        .None => assert false,
+    }
+    assert parse_passwd_line("# comment") is .None
+    assert parse_passwd_line("broken") is .None
+    match parse_passwd_line("svc0:x:0:0:Service Zero:/svc:/bin/sh") {
+        .Some(p) => {
+            assert p.uid == 0u64
+            assert p.user == "svc0"
+        },
+        .None => assert false,
+    }
+}
+
+test "auth log classic line" {
+    match parse_auth_line("Feb 13 15:14:52 web01 sshd[1042]: Accepted password for alice from 10.42.85.10 port 52123 ssh2", 2027) {
+        .Some(a) => {
+            assert a.host == "web01"
+            assert a.svc == "sshd"
+            assert a.pid == 1042u64
+            assert a.msg == "Accepted password for alice from 10.42.85.10 port 52123 ssh2"
+            assert a.ns > 0i64
+            match std.time.utc(std.time.Timestamp { ns: a.ns }) {
+                _ => {},
+            }
+        },
+        .None => assert false,
+    }
+    assert parse_auth_line("not a syslog line", 2027) is .None
+    assert parse_auth_line("", 2027) is .None
+}
+
+test "auth log rfc3339 line" {
+    match parse_auth_line_rfc3339("2025-03-10T13:45:02.123456+00:00 web01 sshd[2200]: Failed password for bob from 203.0.113.7 port 44104 ssh2") {
+        .Some(a) => {
+            assert a.host == "web01"
+            assert a.svc == "sshd"
+            assert a.pid == 2200u64
+            assert a.ns == 1741614302123456000i64
+        },
+        .None => assert false,
+    }
+    assert parse_auth_line_rfc3339("Feb 13 15:14:52 web01 sshd[1]: x") is .None
+}
+
+test "sshd message specifics" {
+    match parse_ssh_msg("sshd", "Accepted password for alice from 10.42.85.10 port 52123 ssh2") {
+        .Some(s) => {
+            assert s.user == "alice"
+            assert s.ip == "10.42.85.10"
+            assert s.port == 52123u64
+            assert s.method == "password"
+            assert s.ok
+        },
+        .None => assert false,
+    }
+    match parse_ssh_msg("sshd", "Failed password for invalid user admin from 203.0.113.7 port 44102 ssh2") {
+        .Some(s) => {
+            assert s.user == "admin"
+            assert s.ip == "203.0.113.7"
+            assert !s.ok
+        },
+        .None => assert false,
+    }
+    match parse_ssh_msg("sshd", "Failed password for root from 203.0.113.7 port 44103 ssh2") {
+        .Some(s) => {
+            assert s.user == "root"
+            assert !s.ok
+        },
+        .None => assert false,
+    }
+    match parse_ssh_msg("sshd", "Accepted publickey for deploy from 10.42.85.99 port 40001 ssh2: RSA SHA256:abc") {
+        .Some(s) => {
+            assert s.user == "deploy"
+            assert s.method == "publickey"
+            assert s.ok
+        },
+        .None => assert false,
+    }
+    match parse_ssh_msg("sshd", "session opened for user alice by (uid=0)") {
+        .Some(s) => {
+            assert s.user == "alice"
+            assert s.method == "session"
+        },
+        .None => assert false,
+    }
+    assert parse_ssh_msg("sshd", "Server listening on 0.0.0.0 port 22") is .None
+    assert parse_ssh_msg("sudo", "alice : TTY=pts/0 ; PWD=/home/alice") is .None
+}
+
+test "svc pid split" {
+    match svc_pid_of("systemd-logind[812]") {
+        (svc, pid) => {
+            assert svc == "systemd-logind"
+            assert pid == 812u64
+        },
+    }
+    match svc_pid_of("sudo") {
+        (svc, pid) => {
+            assert svc == "sudo"
+            assert pid == 0u64
+        },
+    }
+}

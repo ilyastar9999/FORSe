@@ -1,0 +1,540 @@
+/// ext2/3/4 filesystem: superblock, group descriptors, inodes (direct + indirect
+/// + extent-mapped), directory listing and file reading. Read-only over a raw
+/// device file (whole image or one partition slice at a fixed base offset).
+namespace forse.core
+
+pub const EXT4_PLUGIN: str = "fs.ext4@0.1.0"
+/// Upper bound for one recovered file (256 MiB).
+pub const EXT4_MAX_FILE: u64 = 268435456u64
+/// Upper bound for one directory's decoded bytes.
+pub const EXT4_MAX_DIR: u64 = 16777216u64
+
+// ---- byte helpers -----------------------------------------------------------
+
+priv fn erd16(d: [u8], p: u64) -> u64 {
+    if p + 2u64 > d.len() {
+        return 0u64
+    }
+    d[p].to_u64() | (d[p + 1u64].to_u64() << 8u64)
+}
+
+priv fn erd32(d: [u8], p: u64) -> u64 {
+    erd16(d, p) | (erd16(d, p + 2u64) << 16u64)
+}
+
+// ---- types ------------------------------------------------------------------
+
+/// An ext2/3/4 volume. `path` is the device file, `base` the byte offset of the
+/// volume (partition) start — the superblock lives at base + 1024.
+pub struct ExtVol {
+    pub path: str
+    pub base: u64
+    pub block_size: u64
+    pub blocks_count: u64
+    pub inodes_count: u64
+    pub inodes_per_group: u64
+    pub inode_size: u64
+    /// Number of block groups.
+    pub groups: u64
+    /// Byte offset (volume-relative) of the group descriptor table.
+    pub gd_offset: u64
+    pub first_data_block: u64
+}
+
+pub struct ExtInode {
+    pub ino: u64
+    pub mode: u64
+    /// Low 32 bits + i_size_high.
+    pub size: u64
+    /// Raw 60-byte i_block area (mapping tree root).
+    pub iblock: Vec<u8>
+}
+
+pub struct ExtDirent {
+    pub ino: u64
+    pub name: str
+    pub is_dir: bool
+}
+
+// ---- device reading ---------------------------------------------------------
+
+/// Read volume-relative bytes `[off, off+len)`. Bounded by the volume size.
+priv fn ext4_read_vol(v: ExtVol, off: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if len == 0u64 {
+        return Vec.new()
+    }
+    let fd = std.sys.Fs.open(v.path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.read_exact_at(fd, v.base + off, len)?
+}
+
+priv fn ext4_block(v: ExtVol, blk: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    ext4_read_vol(v, blk * v.block_size, v.block_size)?
+}
+
+// ---- open -------------------------------------------------------------------
+
+/// Probe and open an ext2/3/4 filesystem whose superblock sits at device offset
+/// `base + 1024` (base = partition start). .None when the magic 0xEF53 is absent.
+pub fn ext4_open(path: str, base: u64) -> Option<ExtVol> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let got = std.sys.Fs.read_exact_at(fd, base + 1024u64, 264u64)?
+    let s = got.view_of()
+    if s.len() < 264u64 {
+        return .None
+    }
+    if erd16(s, 56u64) != 0xef53u64 {
+        return .None
+    }
+    let log_bs = erd32(s, 24u64)
+    if log_bs > 6u64 {
+        return .None
+    }
+    let block_size = 1024u64 << log_bs
+    let inodes_count = erd32(s, 0u64)
+    let blocks_count = erd32(s, 4u64)
+    let inodes_per_group = erd32(s, 40u64)
+    let inode_size = erd16(s, 88u64)
+    let first_data_block = erd32(s, 20u64)
+    if inodes_per_group == 0u64 || inode_size < 128u64 || inode_size > 512u64 {
+        return .None
+    }
+    if blocks_count == 0u64 || inodes_count == 0u64 {
+        return .None
+    }
+    let blocks_per_group = erd32(s, 32u64)
+    if blocks_per_group == 0u64 {
+        return .None
+    }
+    let groups = (blocks_count + blocks_per_group - 1u64) / blocks_per_group
+    // Group descriptors live in the block after the superblock (block 1, or 2
+    // when 1 KiB blocks make the superblock occupy block 1).
+    let gd_block = if block_size == 1024u64 { 2u64 } else { 1u64 }
+    .Some(ExtVol {
+        path: path.clone(),
+        base,
+        block_size,
+        blocks_count,
+        inodes_count,
+        inodes_per_group,
+        inode_size,
+        groups,
+        gd_offset: gd_block * block_size,
+        first_data_block,
+    })
+}
+
+// ---- group descriptors and inode table --------------------------------------
+
+priv fn ext4_group_of(v: ExtVol, ino: u64) -> u64 {
+    if ino == 0u64 || v.inodes_per_group == 0u64 {
+        return 0u64
+    }
+    (ino - 1u64) / v.inodes_per_group
+}
+
+/// First block of group `g`'s inode table (basic 32-byte descriptor, table ptr @8).
+priv fn ext4_inode_table_block(v: ExtVol, g: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if g >= v.groups {
+        return 0u64
+    }
+    let desc = ext4_read_vol(v, v.gd_offset + g * 32u64, 32u64)?
+    erd32(desc.view_of(), 8u64)
+}
+
+// ---- inode ------------------------------------------------------------------
+
+/// Read an inode. .None for out-of-range inode numbers or unreadable tables.
+pub fn ext4_read_inode(v: ExtVol, ino: u64) -> Option<ExtInode> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if ino == 0u64 || ino > v.inodes_count {
+        return .None
+    }
+    let itab = ext4_inode_table_block(v, ext4_group_of(v, ino))?
+    if itab == 0u64 {
+        return .None
+    }
+    let idx = (ino - 1u64) % v.inodes_per_group
+    let byte_off = itab * v.block_size + idx * v.inode_size
+    let raw = ext4_read_vol(v, byte_off, v.inode_size)?
+    if raw.len() < 128u64 {
+        return .None
+    }
+    let d = raw.view_of()
+    let mode = erd16(d, 0u64)
+    let lo = erd32(d, 4u64)
+    let hi = erd32(d, 108u64)
+    let ib = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 60u64 && 40u64 + i < d.len() {
+        ib.push_byte(d[40u64 + i])
+        i += 1u64
+    }
+    let block_bytes = std.bytes.Bytes.into_vec(move ib)
+    .Some(ExtInode { ino, mode, size: lo | (hi << 32u64), iblock: block_bytes })
+}
+
+priv fn ext4_is_dir(i: ExtInode) -> bool {
+    (i.mode & 0xf000u64) == 0x4000u64
+}
+
+priv fn ext4_is_reg(i: ExtInode) -> bool {
+    (i.mode & 0xf000u64) == 0x8000u64
+}
+
+/// Extent-mapped when the i_block header carries the 0xF30A magic.
+priv fn ext4_is_extent(i: ExtInode) -> bool {
+    if i.iblock.len() < 6u64 {
+        return false
+    }
+    erd16(i.iblock, 0u64) == 0xf30au64
+}
+
+// ---- block mapping ----------------------------------------------------------
+
+/// Read the file bytes of an inode (extent tree or direct/indirect blocks up to
+/// double), capped at EXT4_MAX_FILE.
+pub fn ext4_read_file(v: ExtVol, i: ExtInode) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !ext4_is_reg(i) && !ext4_is_dir(i) {
+        return Vec.new()
+    }
+    let cap: u64 = if i.size > EXT4_MAX_FILE { EXT4_MAX_FILE } else { i.size }
+    if cap == 0u64 {
+        return Vec.new()
+    }
+    if ext4_is_extent(i) {
+        let out = std.bytes.Bytes.new()
+        let _ = ext4_extents_into(v, i.iblock, cap, mut out)?
+        return bytes_to_vec(mut out)
+    }
+    let out = std.bytes.Bytes.new()
+    let d: u64 = 0u64
+    while d < 12u64 && out.len() < cap {
+        ext4_take_block(v, erd32(i.iblock, d * 4u64), cap, mut out)?
+        d += 1u64
+    }
+    if out.len() < cap {
+        let s = ext4_block(v, erd32(i.iblock, 12u64 * 4u64))?
+        let n = s.len() / 4u64
+        let i2: u64 = 0u64
+        while i2 < n && out.len() < cap {
+            ext4_take_block(v, erd32(s.view_of(), i2 * 4u64), cap, mut out)?
+            i2 += 1u64
+        }
+    }
+    if out.len() < cap {
+        let dl = ext4_block(v, erd32(i.iblock, 13u64 * 4u64))?
+        let n = dl.len() / 4u64
+        let i2: u64 = 0u64
+        while i2 < n && out.len() < cap {
+            let l2b = ext4_block(v, erd32(dl.view_of(), i2 * 4u64))?
+            let m = l2b.len() / 4u64
+            let j: u64 = 0u64
+            while j < m && out.len() < cap {
+                ext4_take_block(v, erd32(l2b.view_of(), j * 4u64), cap, mut out)?
+                j += 1u64
+            }
+            i2 += 1u64
+        }
+    }
+    bytes_to_vec(mut out)
+}
+
+priv fn bytes_to_vec(mut b: std.bytes.Bytes) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    let view = b.view_of()
+    while i < view.len() {
+        v.push(view[i])
+        i += 1u64
+    }
+    v
+}
+
+/// Append up to one block of bytes (bounded by `cap`) when `blk` is live.
+priv fn ext4_take_block(v: ExtVol, blk: u64, cap: u64, mut out: std.bytes.Bytes) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if blk == 0u64 || out.len() >= cap {
+        return
+    }
+    let avail = cap - out.len()
+    let want: u64 = if v.block_size < avail { v.block_size } else { avail }
+    let raw = ext4_read_vol(v, blk * v.block_size, want)?
+    let j: u64 = 0u64
+    while j < raw.len() {
+        out.push_byte(raw[j])
+        j += 1u64
+    }
+}
+
+/// Walk an extent-tree node (header eh_magic/eh_entries/eh_depth at 0/2/6, then
+/// 12-byte entries) collecting file bytes. False on a broken tree.
+priv fn ext4_extents_into(v: ExtVol, node: [u8], cap: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if node.len() < 12u64 {
+        return false
+    }
+    if erd16(node, 0u64) != 0xf30au64 {
+        return false
+    }
+    let entries = erd16(node, 2u64)
+    let depth = erd16(node, 6u64)
+    if entries == 0u64 || 12u64 + entries * 12u64 > node.len() {
+        return false
+    }
+    let k: u64 = 0u64
+    let mut_k = k
+    while mut_k < entries {
+        let e = 12u64 + mut_k * 12u64
+        if depth == 0u64 {
+            // extent: ee_block u32, ee_len u16, ee_start_hi u16, ee_start_lo u32
+            let start = erd32(node, e + 8u64) | (erd16(node, e + 6u64) << 32u64)
+            let ee_len = erd16(node, e + 4u64)
+            if start != 0u64 && ee_len > 0u64 && ee_len <= 32768u64 && out.len() < cap {
+                let want = ee_len * v.block_size
+                let avail = cap - out.len()
+                let take: u64 = if want < avail { want } else { avail }
+                let raw = ext4_read_vol(v, start * v.block_size, take)?
+                let j: u64 = 0u64
+                while j < raw.len() {
+                    out.push_byte(raw[j])
+                    j += 1u64
+                }
+            }
+        } else {
+            // index: ei_block u32, ei_leaf_lo u32 at +4
+            let leaf = erd32(node, e + 4u64)
+            if leaf == 0u64 {
+                return false
+            }
+            let child = ext4_block(v, leaf)?
+            if !ext4_extents_into(v, child.view_of(), cap, mut out)? {
+                return false
+            }
+            if out.len() >= cap {
+                return true
+            }
+        }
+        mut_k += 1u64
+    }
+    true
+}
+
+// ---- directories ------------------------------------------------------------
+
+/// List a directory inode: linear dirent blocks (inode u32, rec_len u16,
+/// name_len u8, file_type u8, name). rec_len == 0 -> step 4 (corrupt-entry guard).
+pub fn ext4_list(v: ExtVol, dir_ino: u64) -> Vec<ExtDirent> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<ExtDirent> = Vec.new()
+    let dino = match ext4_read_inode(v, dir_ino)? {
+        .Some(i) => i,
+        .None => return out,
+    }
+    if !ext4_is_dir(dino) {
+        return out
+    }
+    let cap: u64 = if dino.size > EXT4_MAX_DIR { EXT4_MAX_DIR } else { dino.size }
+    let data = ext4_read_file(v, dino)?
+    let d = data.view_of()
+    let limit: u64 = if d.len() < cap { d.len() } else { cap }
+    let mut_pos: u64 = 0u64
+    while mut_pos + 8u64 <= limit {
+        let ino = erd32(d, mut_pos)
+        let rec_len = erd16(d, mut_pos + 4u64)
+        let name_len = d[mut_pos + 6u64].to_u64()
+        let ftype = d[mut_pos + 7u64]
+        let step: u64 = if rec_len == 0u64 { 4u64 } else { rec_len }
+        if step < 8u64 || mut_pos + step > limit {
+            mut_pos += 4u64
+            continue
+        }
+        if ino != 0u64 && name_len > 0u64 && name_len <= 255u64 && mut_pos + 8u64 + name_len <= limit {
+            let nb = std.bytes.Bytes.new()
+            let j: u64 = 0u64
+            while j < name_len {
+                nb.push_byte(d[mut_pos + 8u64 + j])
+                j += 1u64
+            }
+            let nm = nb.to_str() ?? ""
+            if nm != "." && nm != ".." {
+                out.push(ExtDirent { ino, name: nm, is_dir: ftype == 2u8 })
+            }
+        }
+        mut_pos += step
+    }
+    out
+}
+
+/// Find a directory entry by exact name.
+pub fn ext4_lookup(v: ExtVol, dir_ino: u64, want: str) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: u64 = 0u64
+    let mut_found = found
+    for e in ext4_list(v, dir_ino)? {
+        if e.name == want {
+            mut_found = e.ino
+            break
+        }
+    }
+    if mut_found != 0u64 {
+        .Some(mut_found)
+    } else {
+        .None
+    }
+}
+
+/// Resolve a POSIX path ("/var/log/auth.log") from the root inode (2).
+pub fn ext4_resolve(v: ExtVol, p: str) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parts = p.split("/")
+    let mut_cur: u64 = 2u64
+    for part in parts {
+        let s = part.trim()
+        if s.is_empty() {
+            continue
+        }
+        match ext4_lookup(v, mut_cur, s)? {
+            .Some(next) => {
+                mut_cur = next
+            },
+            .None => return .None,
+        }
+    }
+    .Some(mut_cur)
+}
+
+// ---- ingest: Linux artifact walk over an ext volume --------------------------
+
+pub struct ExtFileNode {
+    /// Path below "/" starting with "/".
+    pub path: str
+    pub ino: u64
+    pub size: u64
+}
+
+/// Upper bound for a carved artifact file (64 MiB).
+pub const EXT4_ARTIFACT_MAX: u64 = 67108864u64
+
+/// Depth-first walk of directory inodes. Depth counts directory levels below the
+/// start inode; leaf files are always appended.
+priv fn ext4_walk_into(v: ExtVol, dir_ino: u64, prefix: str, depth: u64, mut out: Vec<ExtFileNode>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > 6u64 {
+        return out.len()
+    }
+    let entries = ext4_list(v, dir_ino)?
+    for e in entries {
+        let child_path = if prefix == "/" { "/${e.name}" } else { "${prefix}/${e.name}" }
+        if e.is_dir {
+            let _ = ext4_walk_into(v, e.ino, child_path, depth + 1u64, mut out)?
+        } else {
+            match ext4_read_inode(v, e.ino)? {
+                .Some(i) => {
+                    if ext4_is_reg(i) && i.size > 0u64 && i.size <= EXT4_ARTIFACT_MAX {
+                        out.push(ExtFileNode { path: child_path, ino: e.ino, size: i.size })
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    out.len()
+}
+
+/// True when a path under /var/log holds a Linux auth/syslog artifact.
+priv fn ext4_is_authlog(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path.clone())
+    if !low.starts_with("/var/log/") {
+        return false
+    }
+    let name = low[9u64..low.len()].clone()
+    name.starts_with("auth.log") || name.starts_with("secure") || name.starts_with("syslog") || name.starts_with("messages")
+}
+
+/// Decode a text artifact (logs/passwd are ASCII/UTF-8); malformed bytes -> "".
+priv fn ext4_text_of(data: Vec<u8>) -> str {
+    let s: str = try {
+        std.text.from_utf8_slice(data.view_of())?
+    } catch {
+        _ => "".clone(),
+    }
+    s
+}
+
+/// Ingest Linux artifacts (/var/log auth logs, /etc/passwd) carved from an ext
+/// volume found in `path` (whole-image superblock at base 0, or an MBR/GPT
+/// partition). Returns (parsed files, inserted facts).
+pub fn ingest_ext_image(path: str, image_sha: str, evidence_id: i64, host: Option<str>) -> (u64, u64) needs { std.sys.Fs, std.sys.Clock, sql.Db } fails { std.sys.IoError, sql.Error } {
+    let mut_vol: Option<ExtVol> = ext4_open(path, 0u64)?
+    if mut_vol is .None {
+        // scan partitions for an ext superblock
+        let img = ewf_open_raw(path)?
+        let parts = image_partitions(img)?
+        for p in parts {
+            let base = p.lba * 512u64
+            if ext4_open(path, base)? is .Some(vol) {
+                mut_vol = .Some(vol)
+                break
+            }
+        }
+    }
+    match mut_vol {
+        .Some(v) => {
+            let (files, facts) = ingest_ext_volume(v, image_sha, evidence_id, host)?
+            let _ = insert_coverage(evidence_id, EXT4_PLUGIN.clone(), "ok", "files=${files} facts=${facts}")?
+            (files, facts)
+        },
+        .None => (0u64, 0u64),
+    }
+}
+
+priv fn ingest_ext_volume(v: ExtVol, image_sha: str, evidence_id: i64, host: Option<str>) -> (u64, u64) needs { std.sys.Fs, std.sys.Clock, sql.Db } fails { std.sys.IoError, sql.Error } {
+    let short = image_sha[0u64..12u64].clone()
+    // current year for classic syslog headers
+    let now = std.time.wall_ns()
+    let utc = std.time.utc(std.time.Timestamp { ns: now })
+    let year = utc.date.year
+    let files: u64 = 0u64
+    let facts: u64 = 0u64
+    let mut_files = files
+    let mut_facts = facts
+    for root in ["/var/log", "/etc", "/root", "/home"] {
+        let rino = ext4_resolve(v, root)?
+        match rino {
+            .Some(r) => {
+                let nodes: Vec<ExtFileNode> = Vec.new()
+                let _ = ext4_walk_into(v, r, root, 0u64, mut nodes)?
+                for node in nodes {
+                    let path = node.path.clone()
+                    let is_passwd = path == "/etc/passwd"
+                    let is_auth = ext4_is_authlog(path.clone())
+                    if !is_passwd && !is_auth {
+                        continue
+                    }
+                    let ino = ext4_read_inode(v, node.ino)?
+                    match ino {
+                        .Some(i) => {
+                            let data = ext4_read_file(v, i)?
+                            if data.len() == 0u64 {
+                                continue
+                            }
+                            let fsha = std.enc.hex_str(std.crypto.sha256(data.view_of()))
+                            if evidence_id_by_sha(fsha.clone())? is .Some(_e) {
+                                continue
+                            }
+                            let kind = if is_passwd { "passwd" } else { "linux_log" }
+                            let feid = insert_evidence(fsha.clone(), data.len().to_i64(), "${short}:${path}", kind, host)?
+                            let _ = insert_coverage(feid, EXT4_PLUGIN.clone(), "ok", "carved from ${short} at ${path}")?
+                            let text = ext4_text_of(data)
+                            let nf = if is_passwd {
+                                ingest_passwd_text(text, fsha.clone(), feid, host)?
+                            } else {
+                                ingest_authlog_text(text, fsha.clone(), feid, host, year)?
+                            }
+                            mut_files += 1u64
+                            mut_facts += nf
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    (mut_files, mut_facts)
+}
