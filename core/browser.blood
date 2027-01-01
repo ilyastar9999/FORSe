@@ -1,0 +1,445 @@
+/// Chrome/Edge/Chromium browser History parser over the SQLite reader:
+/// urls / visits / downloads tables -> facts browser.url.visit and
+/// browser.download. Timestamps are WebKit (microseconds since 1601-01-01).
+namespace forse.core
+
+pub const BROWSER_PLUGIN: str = "browser.chrome@0.1.0"
+/// Microseconds between 1601-01-01 and 1970-01-01 (WebKit epoch offset).
+const WEBKIT_EPOCH_DIFF_US: i64 = 11644473600000000i64
+
+const TRANSITION_CLIENT_REDIRECT: u64 = 0x01000000u64
+const TRANSITION_SERVER_REDIRECT: u64 = 0x02000000u64
+const TRANSITION_CHAIN_START: u64 = 0x10000000u64
+const TRANSITION_CHAIN_END: u64 = 0x20000000u64
+
+/// WebKit (Chrome) timestamp, microseconds since 1601-01-01, to Unix ns.
+/// Values before the Unix epoch map to 0 (absent time).
+pub fn webkit_to_ns(t: i64) -> i64 {
+    if t <= WEBKIT_EPOCH_DIFF_US {
+        return 0i64
+    }
+    (t - WEBKIT_EPOCH_DIFF_US) * 1000i64
+}
+
+/// Core transition type: low byte of the raw PageTransition value.
+pub fn transition_core(t: u64) -> u64 {
+    t & 0xffu64
+}
+
+/// Human name of the core transition type (0..=11 per ui::PageTransition).
+pub fn transition_name(core: u64) -> str {
+    match core {
+        1u64 => "link",
+        2u64 => "typed",
+        3u64 => "auto_bookmark",
+        4u64 => "auto_subframe",
+        5u64 => "manual_subframe",
+        6u64 => "generated",
+        7u64 => "start_page",
+        8u64 => "form_submit",
+        10u64 => "keyword",
+        11u64 => "keyword_generated",
+        _ => "other",
+    }
+}
+
+pub fn transition_client_redirect(t: u64) -> bool {
+    (t & TRANSITION_CLIENT_REDIRECT) != 0u64
+}
+
+pub fn transition_server_redirect(t: u64) -> bool {
+    (t & TRANSITION_SERVER_REDIRECT) != 0u64
+}
+
+pub fn transition_chain_start(t: u64) -> bool {
+    (t & TRANSITION_CHAIN_START) != 0u64
+}
+
+pub fn transition_chain_end(t: u64) -> bool {
+    (t & TRANSITION_CHAIN_END) != 0u64
+}
+
+/// Host part of a URL: after "://" up to the first '/', '?' or '#'; when no
+/// scheme is present, up to the first '/'. Lowercased. "" when none.
+pub fn browser_host_hint(url: str) -> str {
+    let s = std.text.ascii_lower_str(url.trim().clone())
+    let start = match sq_idx_byte(s, 0u64, 58u8) {
+        .Some(k) => {
+            if k + 2u64 < s.len() && s.byte(k + 1u64) == 47u8 && s.byte(k + 2u64) == 47u8 {
+                k + 3u64
+            } else {
+                0u64
+            }
+        },
+        .None => 0u64,
+    }
+    let end = start
+    while end < s.len() {
+        let c = s.byte(end)
+        if c == 47u8 || c == 63u8 || c == 35u8 {
+            break
+        }
+        end += 1u64
+    }
+    if end <= start {
+        return "".clone()
+    }
+    s[start..end].clone()
+}
+
+priv fn sq_idx_byte(s: str, from: u64, want: u8) -> Option<u64> {
+    std.text.find_byte_from(s, from, |c| c == want)
+}
+
+/// True when the sqlite_master tables look like a browser History DB:
+/// urls plus visits or downloads.
+pub fn browser_is_history(tabs: Vec<SqliteTable>) -> bool {
+    let urls: bool = false
+    let visits: bool = false
+    let downloads: bool = false
+    for t in tabs {
+        let n = std.text.ascii_lower_str(t.name.clone())
+        if n == "urls" {
+            urls = true
+        } else if n == "visits" {
+            visits = true
+        } else if n == "downloads" {
+            downloads = true
+        }
+    }
+    urls && (visits || downloads)
+}
+
+pub fn sqlite_is_browser_history(d: [u8]) -> bool {
+    match sqlite_tables(d) {
+        .Some(tabs) => browser_is_history(tabs),
+        .None => false,
+    }
+}
+
+/// Column names of a CREATE TABLE statement (lowercased, in declaration
+/// order). Table-level constraints (PRIMARY KEY, CHECK, ...) are skipped.
+priv fn sq_cols_from_sql(sql: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let lp = match sq_idx_byte(sql, 0u64, 40u8) {
+        .Some(p) => p,
+        .None => return out,
+    }
+    let i = lp + 1u64
+    let depth: u64 = 1u64
+    let tok = lp + 1u64
+    while i < sql.len() {
+        let c = sql.byte(i)
+        if c == 40u8 {
+            depth += 1u64
+        } else if c == 41u8 {
+            depth -= 1u64
+            if depth == 0u64 {
+                break
+            }
+        } else if c == 44u8 && depth == 1u64 {
+            sq_push_col(mut out, sql[tok..i])
+            tok = i + 1u64
+        }
+        i += 1u64
+    }
+    if depth == 0u64 {
+        sq_push_col(mut out, sql[tok..i])
+    }
+    out
+}
+
+priv fn sq_push_col(mut out: Vec<str>, part: str) {
+    let t = part.trim().clone()
+    if t.is_empty() {
+        return
+    }
+    // first token ends at whitespace or an opening paren (type sizes)
+    let j = std.text.find_byte_from(t, 0u64, |c| c == 32u8 || c == 9u8 || c == 40u8)
+    let raw = match j {
+        .Some(k) => t[0u64..k].clone(),
+        .None => t.clone(),
+    }
+    // strip quoting: `name`, "name", [name]
+    let s = raw.clone()
+    let first = if s.len() > 0u64 { s.byte(0u64) } else { 0u8 }
+    if first == 96u8 || first == 34u8 || first == 91u8 {
+        s = s[1u64..].clone()
+        if s.len() > 0u64 {
+            let close: u8 = if first == 91u8 { 93u8 } else { first }
+            match sq_idx_byte(s, 0u64, close) {
+                .Some(k) => s = s[0u64..k].clone(),
+                .None => {},
+            }
+        }
+    }
+    let name = std.text.ascii_lower_str(s)
+    if name == "primary" || name == "unique" || name == "check" || name == "foreign" || name == "constraint" {
+        return
+    }
+    if name.is_empty() {
+        return
+    }
+    out.push(name)
+}
+
+/// Index of a column (case-insensitive); None when absent.
+priv fn sq_col_ix(cols: Vec<str>, want: str) -> Option<u64> {
+    let w = std.text.ascii_lower_str(want)
+    let i: u64 = 0u64
+    while i < cols.len() {
+        if cols[i] == w {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Value readers with fallback positions for the standard Chrome schema.
+priv fn sq_vint(r: SqliteRow, ix: Option<u64>, fb: u64) -> i64 {
+    let i = match ix {
+        .Some(x) => x,
+        .None => fb,
+    }
+    if i < r.values.len() {
+        sqlval_int(r.values[i])
+    } else {
+        0i64
+    }
+}
+
+priv fn sq_vtext(r: SqliteRow, ix: Option<u64>, fb: u64) -> str {
+    let i = match ix {
+        .Some(x) => x,
+        .None => fb,
+    }
+    if i < r.values.len() {
+        let t = sqlval_text(r.values[i]).trim().clone()
+        // control characters and NUL tails are junk
+        let b = std.bytes.Bytes.new()
+        let k: u64 = 0u64
+        while k < t.len() {
+            let c = t.byte(k)
+            if c >= 0x20u8 {
+                b.push_byte(c)
+            }
+            k += 1u64
+        }
+        b.to_str() ?? ""
+    } else {
+        "".clone()
+    }
+}
+
+priv fn sq_state_name(state: i64) -> str {
+    match state {
+        0i64 => "in_progress",
+        1i64 => "complete",
+        2i64 => "cancelled",
+        3i64 => "interrupted",
+        4i64 => "dangerous",
+        _ => "unknown",
+    }
+}
+
+/// Parse a browser History database into facts. One fact per visit row
+/// (joined with its urls entry, rows with visit_count = 0 are dropped) and
+/// one per download row. Returns the number of inserted facts.
+pub fn ingest_browser_db(d: [u8], sha: str, evidence_id: i64, host: Option<str>) -> u64 needs { sql.Db } fails { sql.Error } {
+    let nf: u64 = 0u64
+    let tabs = match sqlite_tables(d) {
+        .Some(t) => t,
+        .None => return 0u64,
+    }
+    let hostname = match host {
+        .Some(h) => h.trim().clone(),
+        .None => "unknown".clone(),
+    }
+    // locate tables
+    let urls_root: u64 = 0u64
+    let visits_root: u64 = 0u64
+    let dl_root: u64 = 0u64
+    let chains_root: u64 = 0u64
+    let urls_sql = "".clone()
+    let visits_sql = "".clone()
+    let dl_sql = "".clone()
+    for t in tabs {
+        let n = std.text.ascii_lower_str(t.name.clone())
+        if n == "urls" {
+            urls_root = t.root
+            urls_sql = t.sql.clone()
+        } else if n == "visits" {
+            visits_root = t.root
+            visits_sql = t.sql.clone()
+        } else if n == "downloads" {
+            dl_root = t.root
+            dl_sql = t.sql.clone()
+        } else if n == "downloads_url_chains" {
+            chains_root = t.root
+        }
+    }
+    if urls_root == 0u64 {
+        return 0u64
+    }
+    // urls: (id PK, url, title, visit_count, ...)
+    let uc = sq_cols_from_sql(urls_sql)
+    let iu = sq_col_ix(uc, "url")
+    let it = sq_col_ix(uc, "title")
+    let ic = sq_col_ix(uc, "visit_count")
+    let url_strs: Vec<str> = Vec.new()
+    let url_titles: Vec<str> = Vec.new()
+    let url_counts: Vec<i64> = Vec.new()
+    let url_ix: std.Map<str, u64> = std.Map.new()
+    for r in sqlite_rows(d, urls_root, 5000000u64) {
+        let id = if r.values.len() > 0u64 { sqlval_int(r.values[0u64]) } else { 0i64 }
+        // INTEGER PRIMARY KEY stores NULL in the record; the rowid holds it
+        let rid = if id == 0i64 { r.rowid } else { id }
+        let u = sq_vtext(r, iu, 1u64)
+        if u.is_empty() {
+            continue
+        }
+        url_ix.insert("${rid}", url_strs.len())
+        url_strs.push(u)
+        url_titles.push(sq_vtext(r, it, 2u64))
+        url_counts.push(sq_vint(r, ic, 3u64))
+    }
+    // visits -> browser.url.visit
+    if visits_root != 0u64 {
+        let vc = sq_cols_from_sql(visits_sql)
+        let ivu = sq_col_ix(vc, "url")
+        let ivt = sq_col_ix(vc, "visit_time")
+        let ivf = sq_col_ix(vc, "from_visit")
+        let ivtr = sq_col_ix(vc, "transition")
+        for r in sqlite_rows(d, visits_root, 5000000u64) {
+            let url_id = sq_vint(r, ivu, 1u64)
+            let ix = match url_ix.get_cloned("${url_id}") {
+                .Some(i) => i,
+                .None => continue,
+            }
+            if url_counts[ix] == 0i64 {
+                continue
+            }
+            let url = url_strs[ix].clone()
+            let title = url_titles[ix].clone()
+            let t_ns = webkit_to_ns(sq_vint(r, ivt, 2u64))
+            let raw = sq_vint(r, ivtr, 4u64).to_u64()
+            let core = transition_core(raw)
+            let fromv = sq_vint(r, ivf, 3u64)
+            let hh = browser_host_hint(url.clone())
+            let cli: i64 = if transition_client_redirect(raw) { 1i64 } else { 0i64 }
+            let srv: i64 = if transition_server_redirect(raw) { 1i64 } else { 0i64 }
+            let cs: i64 = if transition_chain_start(raw) { 1i64 } else { 0i64 }
+            let ce: i64 = if transition_chain_end(raw) { 1i64 } else { 0i64 }
+            let attrs = "{\"url\":\"${jstr(url)}\",\"title\":\"${jstr(title)}\",\"visit_time_ns\":${t_ns},\"transition\":${raw},\"transition_core\":${core},\"transition_name\":\"${transition_name(core)}\",\"client_redirect\":${cli},\"server_redirect\":${srv},\"chain_start\":${cs},\"chain_end\":${ce},\"from_visit\":${fromv},\"browser\":\"chrome\",\"host_hint\":\"${jstr(hh)}\",\"host\":\"${jstr(hostname)}\"}"
+            let loc = "visit:${r.rowid}"
+            let key = fact_key(sha, loc, "browser.url.visit".clone(), BROWSER_PLUGIN)
+            let t: Option<i64> = if t_ns > 0i64 { .Some(t_ns) } else { .None }
+            if insert_fact(key, "browser.url.visit".clone(), evidence_id, loc, t, "source", BROWSER_PLUGIN, attrs, 1.0f64)? {
+                nf += 1u64
+            }
+        }
+    }
+    // downloads -> browser.download
+    if dl_root != 0u64 {
+        // source URL of a download lives in downloads_url_chains (chain_index 0)
+        // when the downloads table has no url column
+        let chain_url: std.Map<str, str> = std.Map.new()
+        if chains_root != 0u64 {
+            for r in sqlite_rows(d, chains_root, 1000000u64) {
+                if r.values.len() >= 3u64 {
+                    let cix = sqlval_int(r.values[1u64])
+                    if cix == 0i64 {
+                        let u = sqlval_text(r.values[2u64]).trim().clone()
+                        if !u.is_empty() {
+                            chain_url.insert("${r.rowid}", u)
+                        }
+                    }
+                }
+            }
+        }
+        let dc = sq_cols_from_sql(dl_sql)
+        let itp = sq_col_ix(dc, "target_path")
+        let ist = sq_col_ix(dc, "start_time")
+        let ien = sq_col_ix(dc, "end_time")
+        let irb = sq_col_ix(dc, "received_bytes")
+        let itb = sq_col_ix(dc, "total_bytes")
+        let istate = sq_col_ix(dc, "state")
+        let iurl = sq_col_ix(dc, "url")
+        for r in sqlite_rows(d, dl_root, 1000000u64) {
+            let tp = sq_vtext(r, itp, 3u64)
+            if tp.is_empty() {
+                continue
+            }
+            let url = match iurl {
+                .Some(_) => sq_vtext(r, iurl, 0u64),
+                .None => match chain_url.get_cloned("${r.rowid}") {
+                    .Some(u) => u,
+                    .None => "".clone(),
+                },
+            }
+            let start_ns = webkit_to_ns(sq_vint(r, ist, 4u64))
+            let end_ns = webkit_to_ns(sq_vint(r, ien, 11u64))
+            let bytes = sq_vint(r, irb, 5u64)
+            let total = sq_vint(r, itb, 6u64)
+            let state = sq_vint(r, istate, 7u64)
+            let attrs = "{\"target_path\":\"${jstr(tp)}\",\"url\":\"${jstr(url)}\",\"start_ns\":${start_ns},\"end_ns\":${end_ns},\"bytes\":${bytes},\"total_bytes\":${total},\"state\":${state},\"state_name\":\"${sq_state_name(state)}\",\"browser\":\"chrome\",\"host\":\"${jstr(hostname)}\"}"
+            let loc = "dl:${r.rowid}"
+            let key = fact_key(sha, loc, "browser.download".clone(), BROWSER_PLUGIN)
+            let t: Option<i64> = if start_ns > 0i64 { .Some(start_ns) } else { .None }
+            if insert_fact(key, "browser.download".clone(), evidence_id, loc, t, "source", BROWSER_PLUGIN, attrs, 1.0f64)? {
+                nf += 1u64
+            }
+        }
+    }
+    nf
+}
+
+test "webkit time conversion" {
+    // 13300000000000000 us since 1601 = 2025-04-25T13:46:40Z
+    assert webkit_to_ns(13300000000000000i64) == 1655526400000000000i64
+    assert webkit_to_ns(0i64) == 0i64
+    assert webkit_to_ns(1000i64) == 0i64
+    assert webkit_to_ns(11644473600000000i64) == 0i64
+    assert webkit_to_ns(11644473600000001i64) == 1000i64
+}
+
+test "transition masks" {
+    assert transition_core(0x30000001u64) == 1u64
+    assert transition_name(transition_core(0x2u64)) == "typed"
+    assert transition_name(transition_core(0x6u64)) == "generated"
+    assert transition_name(0x9u64) == "other"
+    assert transition_client_redirect(0x01000002u64)
+    assert transition_server_redirect(0x02000002u64)
+    assert !transition_client_redirect(0x02000002u64)
+    assert transition_chain_start(0x10000001u64)
+    assert transition_chain_end(0x20000001u64)
+    assert !transition_chain_start(0x00000001u64)
+}
+
+test "host hint extraction" {
+    assert browser_host_hint("https://mail.example.com/path?x=1#frag") == "mail.example.com"
+    assert browser_host_hint("http://10.0.0.5:8080/a") == "10.0.0.5:8080"
+    assert browser_host_hint("file:///C:/tmp/x") == ""
+    assert browser_host_hint("example.org/page") == "example.org"
+    assert browser_host_hint("") == ""
+}
+
+test "column names from CREATE TABLE sql" {
+    let cols = sq_cols_from_sql(
+        "CREATE TABLE urls (id INTEGER PRIMARY KEY AUTOINCREMENT, url LONGVARCHAR, title LONGVARCHAR, visit_count INTEGER DEFAULT 0 NOT NULL, typed_count INTEGER DEFAULT 0 NOT NULL, last_visit_time INTEGER NOT NULL, hidden INTEGER DEFAULT 0 NOT NULL)",
+    )
+    assert cols.len() == 7u64
+    assert cols[0u64] == "id"
+    match sq_col_ix(cols, "URL") {
+        .Some(k) => assert k == 1u64,
+        .None => assert false,
+    }
+    match sq_col_ix(cols, "visit_count") {
+        .Some(k) => assert k == 3u64,
+        .None => assert false,
+    }
+    let cols2 = sq_cols_from_sql("CREATE TABLE t (a TEXT, UNIQUE(a), PRIMARY KEY(a))")
+    assert cols2.len() == 1u64
+    assert cols2[0u64] == "a"
+}

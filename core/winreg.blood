@@ -27,6 +27,35 @@ pub struct RegRun {
     pub nk: u64
 }
 
+pub struct RegShimcache {
+    pub path: str
+    /// Last-modified FILETIME of the cache entry as Unix ns (0 when not plausible).
+    pub last_write_ns: u64
+    /// 1 when the entry is marked as executed (Win10 entries are always 1).
+    pub exec_flag: u64
+    /// Zero-based position of the entry in the cache buffer.
+    pub position: u64
+}
+
+pub struct RegUserAssist {
+    /// ROT13-encoded value name (as stored in the hive).
+    pub program_rot13: str
+    /// Decoded program path.
+    pub program_decoded: str
+    /// Execution count (0 when the value is an old UEME format).
+    pub count: u64
+    /// Last-execution FILETIME as Unix ns (0 when absent).
+    pub last_exec_ns: u64
+}
+
+pub struct RegAmcache {
+    /// Amcache entry key name (e.g. `0000000000000000`).
+    pub name: str
+    /// `LowerLongPath` of the inventoried file (empty when absent).
+    pub path: str
+    pub nk: u64
+}
+
 /// JSON-escape a string (no surrounding quotes).
 pub fn jstr(s: str) -> str {
     let out = std.bytes.Bytes.new()
@@ -177,6 +206,213 @@ priv fn safe_host(host: Option<str>) -> str {
     }
 }
 
+/// ROT13 (used for UserAssist value names, which the registry stores encoded).
+pub fn rot13(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 'a' && c <= 'z' {
+            out.push_byte('a' + ((c - 'a' + 13u8) % 26u8))
+        } else if c >= 'A' && c <= 'Z' {
+            out.push_byte('A' + ((c - 'A' + 13u8) % 26u8))
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+/// Decode a UTF-16LE path of `nchars` code units at `p` inside a raw buffer (NUL-trimmed).
+priv fn utf16_path(d: [u8], p: u64, nchars: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    push_utf16(mut b, d, p, nchars)
+    clean_str(b.to_str() ?? "")
+}
+
+/// Parse an AppCompatCache (Shimcache) buffer. Supported variants:
+/// - Windows 10 / Server 2016+ entries with the `10ts` magic (scanned by signature);
+/// - Windows 7 / 2008R2+ entries with version words 0x30/0x31/0x34 (0xbaadf00d signature)
+///   and 0x21/0x22. Unknown variants are skipped without failing the whole buffer.
+pub fn shimcache_parse(buf: [u8]) -> Vec<RegShimcache> {
+    let out: Vec<RegShimcache> = Vec.new()
+    if buf.len() < 8u64 {
+        return out
+    }
+    // Windows 10: entries start with the magic `10ts`; scan for it.
+    let mut_pos: u64 = 0xffffffffffffffffu64
+    let mut_i: u64 = 0u64
+    while mut_i + 4u64 <= buf.len() {
+        if buf[mut_i] == 0x31u8 && buf[mut_i + 1u64] == 0x30u8 && buf[mut_i + 2u64] == 0x74u8 && buf[mut_i + 3u64] == 0x73u8 {
+            mut_pos = mut_i
+            mut_i = buf.len()
+        } else {
+            mut_i += 1u64
+        }
+    }
+    if mut_pos != 0xffffffffffffffffu64 {
+        let p = mut_pos
+        let pos: u64 = 0u64
+        let mut_p = p
+        while mut_p + 22u64 <= buf.len() {
+            if !(buf[mut_p] == 0x31u8 && buf[mut_p + 1u64] == 0x30u8 && buf[mut_p + 2u64] == 0x74u8 && buf[mut_p + 3u64] == 0x73u8) {
+                mut_p += 1u64
+            } else {
+                let pl = rd16(buf, mut_p + 12u64)
+                let dat = mut_p + 14u64
+                if pl < 2u64 || pl > 8192u64 || dat + pl + 8u64 > buf.len() {
+                    mut_p += 4u64
+                } else {
+                    let nchars = pl / 2u64
+                    let path = utf16_path(buf, dat, nchars)
+                    let ft = rd64(buf, dat + pl)
+                    let ns = filetime_to_unix_ns(ft)
+                    out.push(RegShimcache {
+                        path,
+                        last_write_ns: ns.to_u64(),
+                        exec_flag: 1u64,
+                        position: pos,
+                    })
+                    mut_p = dat + pl + 8u64
+                    pos += 1u64
+                }
+            }
+        }
+        return out
+    }
+    // Legacy (Win7/2008R2+): first u32 is the header size, entries follow it.
+    let start = rd32(buf, 0u64)
+    let mut_p = if start > 0u64 && start + 4u64 <= buf.len() { start } else { 0u64 }
+    let pos: u64 = 0u64
+    while mut_p + 22u64 <= buf.len() {
+        let esz = rd16(buf, mut_p)
+        let ver = rd16(buf, mut_p + 2u64)
+        if esz < 8u64 || mut_p + esz > buf.len() {
+            mut_p = buf.len()
+        } else if ver == 0x30u64 || ver == 0x31u64 || ver == 0x34u64 {
+            if rd32(buf, mut_p + 4u64) != 0xbaadf00du64 {
+                mut_p = buf.len()
+            } else {
+                let pl = rd16(buf, mut_p + 20u64)
+                let dat = mut_p + 22u64
+                if dat + pl + 1u64 > buf.len() {
+                    mut_p = buf.len()
+                } else {
+                    let nchars = pl / 2u64
+                    let path = utf16_path(buf, dat, nchars)
+                    let ft = rd64(buf, mut_p + 12u64)
+                    let exec: u64 = if ver == 0x30u64 { 1u64 } else { buf[dat + pl].to_u64() }
+                    if !path.is_empty() {
+                        let ns = filetime_to_unix_ns(ft)
+                        out.push(RegShimcache { path, last_write_ns: ns.to_u64(), exec_flag: exec, position: pos })
+                    }
+                    mut_p += esz
+                    pos += 1u64
+                }
+            }
+        } else if ver == 0x21u64 || ver == 0x22u64 {
+            let pl = rd16(buf, mut_p + 16u64)
+            let dat = mut_p + 18u64
+            if dat + pl + 1u64 > buf.len() {
+                mut_p = buf.len()
+            } else {
+                let nchars = pl / 2u64
+                let path = utf16_path(buf, dat, nchars)
+                let ft = rd64(buf, mut_p + 8u64)
+                let exec = buf[dat + pl].to_u64()
+                if !path.is_empty() {
+                    let ns = filetime_to_unix_ns(ft)
+                    out.push(RegShimcache { path, last_write_ns: ns.to_u64(), exec_flag: exec, position: pos })
+                }
+                mut_p += esz
+                pos += 1u64
+            }
+        } else {
+            // unknown variant: skip just past it if the size is sane, otherwise stop
+            mut_p += esz
+        }
+    }
+    out
+}
+
+/// Shimcache entries of a SYSTEM hive (CurrentControlSet\Control\Session Manager\AppCompatCache).
+pub fn winreg_shimcache(d: [u8], h: RegfHive) -> Vec<RegShimcache> {
+    let out: Vec<RegShimcache> = Vec.new()
+    let ccs = current_control_set(d, h) ?? "ControlSet001".clone()
+    let .Some(k) = regf_find(d, h.root, "${ccs}\\Control\\Session Manager\\AppCompatCache") else { return out }
+    let .Some(v) = regf_get(d, k, "AppCompatCache") else { return out }
+    let buf = regf_val_full(d, v.clone())
+    shimcache_parse(buf.view_of())
+}
+
+/// GUID subkey prefixes of interest: Executable ({CEBFF5CD}, also seen as {CEBFF571})
+/// and Shortcut ({F4E57C4B}).
+priv fn userassist_guid_ok(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name)
+    n.starts_with("{cebff5cd") || n.starts_with("{cebff571") || n.starts_with("{f4e57c4b")
+}
+
+/// UserAssist executed-program counts of an NTUSER.DAT hive.
+/// Values under `<GUID>\Count` are ROT13-encoded program paths; Win7+ data is
+/// 16 bytes: u32 session, u32 count, u64 FILETIME of the last execution.
+pub fn winreg_userassist(d: [u8], h: RegfHive) -> Vec<RegUserAssist> {
+    let out: Vec<RegUserAssist> = Vec.new()
+    let .Some(ua) = regf_find(d, h.root, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\UserAssist") else { return out }
+    for k in regf_subkeys(d, ua) {
+        let kn = regf_key_name(d, k)
+        if !userassist_guid_ok(kn.clone()) {
+            // skip other GUID buckets
+        } else {
+            match regf_child(d, k, "Count") {
+                .Some(cnt) => {
+                    for v in regf_values(d, cnt) {
+                        if v.name.is_empty() || v.ty != 3u64 {
+                            // skip
+                        } else {
+                            let count: u64 = 0u64
+                            let ft: u64 = 0u64
+                            let dv = v.data.view_of()
+                            if dv.len() >= 16u64 {
+                                count = rd32(dv, 4u64)
+                                ft = rd64(dv, 8u64)
+                            }
+                            out.push(RegUserAssist {
+                                program_rot13: v.name.clone(),
+                                program_decoded: rot13(v.name.clone()),
+                                count,
+                                last_exec_ns: filetime_to_unix_ns(ft).to_u64(),
+                            })
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    out
+}
+
+/// Amcache-style inventory entries (`ROOT\InventoryApplicationFile`), found in a
+/// dedicated Amcache.hve when it is present in the evidence set.
+pub fn winreg_amcache(d: [u8], h: RegfHive) -> Vec<RegAmcache> {
+    let out: Vec<RegAmcache> = Vec.new()
+    let .Some(inv) = regf_find(d, h.root, "ROOT\\InventoryApplicationFile") else { return out }
+    for k in regf_subkeys(d, inv) {
+        let name = regf_key_name(d, k)
+        if name.is_empty() {
+            // skip
+        } else {
+            let path = match regf_get(d, k, "LowerLongPath") {
+                .Some(v) => regf_val_str(v),
+                .None => "".clone(),
+            }
+            out.push(RegAmcache { name, path, nk: k })
+        }
+    }
+    out
+}
+
 /// Parse a hive buffer and write its artifacts as facts. Returns (kind_code, facts_inserted).
 /// kind_code: 1=SYSTEM services, 2=SAM accounts, 3=SOFTWARE/NTUSER run keys, 0=unrecognized.
 pub fn ingest_hive(d: [u8], sha: str, evidence_id: i64, host: Option<str>) -> (u64, u64) needs { sql.Db } fails { sql.Error } {
@@ -198,6 +434,15 @@ pub fn ingest_hive(d: [u8], sha: str, evidence_id: i64, host: Option<str>) -> (u
             let ns = filetime_to_unix_ns(regf_key_time(d, s.nk))
             let t: Option<i64> = if ns > 0i64 { .Some(ns) } else { .None }
             if insert_fact(key, "win.reg.service".clone(), evidence_id, loc, t, "source", REG_PLUGIN, attrs, 1.0f64)? {
+                inserted += 1u64
+            }
+        }
+        for s in winreg_shimcache(d, hive) {
+            let loc = "regf.vk@${ccs}\\Control\\Session Manager\\AppCompatCache#${s.position}"
+            let key = fact_key(sha, loc.clone(), "win.reg.shimcache".clone(), REG_PLUGIN)
+            let attrs = "{\"host\":\"${jstr(hostname.clone())}\",\"path\":\"${jstr(s.path.clone())}\",\"last_write_ns\":${s.last_write_ns},\"exec_flag\":${s.exec_flag},\"position\":${s.position}}"
+            let t: Option<i64> = if s.last_write_ns > 0u64 { .Some(s.last_write_ns.to_i64()) } else { .None }
+            if insert_fact(key, "win.reg.shimcache".clone(), evidence_id, loc, t, "source", REG_PLUGIN, attrs, 1.0f64)? {
                 inserted += 1u64
             }
         }
@@ -223,6 +468,118 @@ pub fn ingest_hive(d: [u8], sha: str, evidence_id: i64, host: Option<str>) -> (u
                 inserted += 1u64
             }
         }
+        for u in winreg_userassist(d, hive) {
+            let loc = "regf.vk@UserAssist\\${u.program_rot13}"
+            let key = fact_key(sha, loc.clone(), "win.reg.userassist".clone(), REG_PLUGIN)
+            let attrs = "{\"host\":\"${jstr(hostname.clone())}\",\"program_rot13\":\"${jstr(u.program_rot13.clone())}\",\"program_decoded\":\"${jstr(u.program_decoded.clone())}\",\"count\":${u.count},\"last_exec_ns\":${u.last_exec_ns}}"
+            let t: Option<i64> = if u.last_exec_ns > 0u64 { .Some(u.last_exec_ns.to_i64()) } else { .None }
+            if insert_fact(key, "win.reg.userassist".clone(), evidence_id, loc, t, "source", REG_PLUGIN, attrs, 1.0f64)? {
+                inserted += 1u64
+            }
+        }
+    }
+    // Amcache-format inventory (dedicated Amcache.hve): key ROOT\InventoryApplicationFile.
+    for a in winreg_amcache(d, hive) {
+        let loc = "regf.nk@ROOT\\InventoryApplicationFile\\${a.name}"
+        let key = fact_key(sha, loc.clone(), "win.reg.amcache".clone(), REG_PLUGIN)
+        let attrs = "{\"host\":\"${jstr(hostname.clone())}\",\"name\":\"${jstr(a.name.clone())}\",\"path\":\"${jstr(a.path.clone())}\"}"
+        let ns = filetime_to_unix_ns(regf_key_time(d, a.nk))
+        let t: Option<i64> = if ns > 0i64 { .Some(ns) } else { .None }
+        if insert_fact(key, "win.reg.amcache".clone(), evidence_id, loc, t, "source", REG_PLUGIN, attrs, 1.0f64)? {
+            inserted += 1u64
+        }
     }
     (code, inserted)
+}
+
+/// Append the little-endian representation of `v` (`n` bytes) to `b` (test helper).
+priv fn wr_le(mut b: std.bytes.Bytes, v: u64, n: u64) {
+    let i: u64 = 0u64
+    while i < n {
+        b.push_byte(((v >> (i * 8u64)) & 0xffu64).to_u8())
+        i += 1u64
+    }
+}
+
+/// Append `s` as UTF-16LE with a NUL terminator (test helper).
+priv fn wr_utf16(mut b: std.bytes.Bytes, s: str) {
+    let src = std.bytes.of_str(s)
+    let i: u64 = 0u64
+    while i < src.len() {
+        b.push_byte(src[i])
+        b.push_byte(0u8)
+        i += 1u64
+    }
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+}
+
+test "shimcache parses synthetic legacy 0x31 buffer" {
+    let path = "C:\\Users\\victim\\AppData\\Roaming\\evil.dll"
+    let pl = (std.bytes.of_str(path).len() + 1u64) * 2u64
+    let b = std.bytes.Bytes.new()
+    wr_le(mut b, 0x30u64, 4u64)
+    let pad: u64 = 0u64
+    while pad < 44u64 {
+        b.push_byte(0u8)
+        pad += 1u64
+    }
+    let esz: u64 = 23u64 + pl
+    wr_le(mut b, esz, 2u64)
+    wr_le(mut b, 0x31u64, 2u64)
+    wr_le(mut b, 0xbaadf00du64, 4u64)
+    wr_le(mut b, 0u64, 4u64)
+    wr_le(mut b, 0x01dc3aba4756d609u64, 8u64)
+    wr_le(mut b, pl, 2u64)
+    wr_utf16(mut b, path)
+    b.push_byte(1u8)
+    // unknown-variant entry: must be skipped without breaking the parser
+    wr_le(mut b, 8u64, 2u64)
+    wr_le(mut b, 0x99u64, 2u64)
+    wr_le(mut b, 0u64, 4u64)
+    let res = shimcache_parse(b.view_of())
+    assert res.len() == 1u64
+    assert res[0].path == path
+    assert res[0].exec_flag == 1u64
+    assert res[0].position == 0u64
+    assert res[0].last_write_ns == filetime_to_unix_ns(0x01dc3aba4756d609u64).to_u64()
+}
+
+test "shimcache parses synthetic windows 10 (10ts) buffer" {
+    let path = "C:\\Windows\\system32\\provtool.exe"
+    let pl = (std.bytes.of_str(path).len() + 1u64) * 2u64
+    let b = std.bytes.Bytes.new()
+    wr_le(mut b, 0x34u64, 4u64)
+    let pad: u64 = 0u64
+    while pad < 48u64 {
+        b.push_byte(0u8)
+        pad += 1u64
+    }
+    b.push_byte(0x31u8)
+    b.push_byte(0x30u8)
+    b.push_byte(0x74u8)
+    b.push_byte(0x73u8)
+    wr_le(mut b, 0u64, 4u64)
+    wr_le(mut b, 0u64, 4u64)
+    wr_le(mut b, pl, 2u64)
+    wr_utf16(mut b, path)
+    wr_le(mut b, 0x01dc3aba6610b8c5u64, 8u64)
+    let pad2: u64 = 0u64
+    while pad2 < 16u64 {
+        b.push_byte(0u8)
+        pad2 += 1u64
+    }
+    let res = shimcache_parse(b.view_of())
+    assert res.len() == 1u64
+    assert res[0].path == path
+    assert res[0].exec_flag == 1u64
+    assert res[0].position == 0u64
+    assert res[0].last_write_ns == filetime_to_unix_ns(0x01dc3aba6610b8c5u64).to_u64()
+}
+
+test "rot13 decodes userassist program names" {
+    assert rot13("Jvaqbjf") == "Windows"
+    assert rot13(rot13("C:\\PROGRA~1")) == "C:\\PROGRA~1"
+    assert rot13("P:\\Hfref\\ivpgvz\\Qbjaybnq\\px.onq.rkr") == "C:\\Users\\victim\\Download\\ck.bad.exe"
+    assert filetime_to_unix_ns(0x01dc3aba4756d609u64) > 0i64
 }

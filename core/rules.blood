@@ -524,6 +524,27 @@ priv fn rule_logon_flow_match() -> u64 needs { sql.Db } fails { sql.Error } {
     n
 }
 
+/// Rule: shimcache entry whose path is in a user-writable location with an executable
+/// extension — programs executed from %Temp%/%AppData%/ProgramData.
+pub fn rule_shimcache_suspicious() -> u64 needs { sql.Db } fails { sql.Error } {
+    let facts = sql"SELECT id, attrs, COALESCE(time_ns, 0) AS time_ns FROM facts WHERE kind = 'win.reg.shimcache' ORDER BY id".query_as<UsnRFact>()?
+    let n: u64 = 0u64
+    for f in facts {
+        let low = std.text.ascii_lower_str(f.attrs.clone())
+        let is_exec = low.contains(".exe") || low.contains(".dll")
+        let writable = low.contains("\\temp\\") || low.contains("appdata") || low.contains("programdata")
+        if is_exec && writable {
+            let path = attr_field(f.attrs.clone(), "path".clone()) ?? "?".clone()
+            let title = "Executed program from a writable location (shimcache): ${path}"
+            let fj = "[${f.id}]"
+            if finding_add("medium".clone(), title, "[\"T1036\"]".clone(), "corr.shimcache_suspicious".clone(), fj, f.time_ns)? {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
 /// Run every correlation rule. Idempotent: existing (rule, title) pairs are skipped.
 pub fn run_rules() -> RuleStats needs { sql.Db } fails { sql.Error } {
     let n: u64 = 0u64
@@ -542,7 +563,36 @@ pub fn run_rules() -> RuleStats needs { sql.Db } fails { sql.Error } {
     n += rule_beacon_like_flow()?
     n += rule_logon_flow_match()?
     n += rule_mem_suspicious_cmdline()?
-    RuleStats { findings: n, rules: 15u64 }
+    n += rule_shimcache_suspicious()?
+    n += rule_browser_executable_download()?
+    RuleStats { findings: n, rules: 17u64 }
+}
+
+/// Executable downloads through the browser (Chrome/Edge History DB):
+/// complete download whose target ends with an executable/script extension.
+pub fn rule_browser_executable_download() -> u64 needs { sql.Db } fails { sql.Error } {
+    let facts = sql"SELECT id, attrs, COALESCE(time_ns, 0) AS time_ns FROM facts WHERE kind = 'browser.download' ORDER BY id".query_as<UsnRFact>()?
+    let n: u64 = 0u64
+    for f in facts {
+        let state = attr_i64(f.attrs.clone(), "state".clone()) ?? -1i64
+        if state != 1i64 {
+            continue
+        }
+        let tp = attr_field(f.attrs.clone(), "target_path".clone()) ?? "".clone()
+        let lower = std.text.ascii_lower_str(tp.clone())
+        let exec = lower.ends_with(".exe") || lower.ends_with(".msi") || lower.ends_with(".scr") || lower.ends_with(".bat") || lower.ends_with(".js") || lower.ends_with(".vbs") || lower.ends_with(".ps1")
+        if !exec {
+            continue
+        }
+        let url = attr_field(f.attrs.clone(), "url".clone()) ?? "".clone()
+        let title = "browser downloaded executable: ${tp}"
+        let fj = "[${f.id}]"
+        if finding_add("medium".clone(), title, "[\"T1105\"]".clone(), "corr.browser_executable_download".clone(), fj, f.time_ns)? {
+            n += 1u64
+        }
+        let _ = url
+    }
+    n
 }
 
 /// Detect suspicious command lines (powershell -enc / -w hidden / iex / FromBase64String).

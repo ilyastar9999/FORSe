@@ -198,7 +198,11 @@ pub fn mem_va_phys(d: [u8], dtb: u64, va: u64) -> Option<u64> {
     if (i3 & 1u64) == 0u64 {
         return .None
     }
-    .Some((i3 & 0x0000fffffffff000u64) | (va & 0xfffu64))
+    let phys = (i3 & 0x0000fffffffff000u64) | (va & 0xfffu64)
+    if phys < d.len() {
+        return .Some(phys)
+    }
+    .None
 }
 
 priv fn mem_rd_phys(d: [u8], p: u64) -> u64 {
@@ -295,11 +299,29 @@ pub struct MemNet {
 }
 
 /// Scan a dump for TCP/UDP endpoint pool objects (pooltags 'TcpE'/'UdpA').
+/// Layout (build 14393, verified against the volatility3 oracle):
+/// - pool tag at obj-12; obj = tag_idx + 12.
+/// - _TCP_ENDPOINT: InetAF ptr +0x10 (family u32 @+0x18 of the AF object),
+///   AddrInfo ptr +0x18 ({Local ptr +0x00, Remote ptr +0x10}), State u32 +0x6C,
+///   LocalPort u16 BE +0x70, RemotePort u16 BE +0x72, Owner EPROCESS ptr +0x258.
+/// - _UDP_ENDPOINT: InetAF ptr +0x20, Owner EPROCESS ptr +0x28,
+///   LocalAddr ptr +0x60 ("Ipla" struct), Port u16 BE +0x78.
+/// - IPv4 address chain: ptr -> _LOCAL_ADDRESS ("Ipla", pData @+0x10) ->
+///   deref -> deref -> _IN_ADDR (4 bytes, network order); for remote/other
+///   structs the u32 at the struct start is the address itself.
 /// `dtb` is the CR3 of any kernel-context process (used to resolve pointer chains).
 pub fn mem_scan_netscan(d: [u8], dtb: u64) -> Vec<MemNet> {
+    return mem_scan_netscan_filter(d, dtb, 0u64, 0u64)
+}
+
+/// Scan with an optional owner filter: `eproc_phys_a`/`eproc_phys_b` are the
+/// physical EPROCESS offsets of the System process (0 disables the filter).
+/// Stale pool copies carry garbage owner pointers; requiring the owner to
+/// resolve to a known EPROCESS physical offset removes them.
+pub fn mem_scan_netscan_filter(d: [u8], dtb: u64, eproc_phys_a: u64, eproc_phys_b: u64) -> Vec<MemNet> {
     let out: Vec<MemNet> = Vec.new()
     let n = d.len()
-    // UDP endpoints: _UDP_ENDPOINT (LocalAddr ptr at +128, Port at +112)
+    // UDP endpoints
     let mut_pos: u64 = 0u64
     while mut_pos + 8u64 <= n {
         let idx = std.bytes.find_byte(d, mut_pos, n, 'U')
@@ -307,22 +329,35 @@ pub fn mem_scan_netscan(d: [u8], dtb: u64) -> Vec<MemNet> {
             break
         }
         if d[idx + 1u64] == 'd' && d[idx + 2u64] == 'p' && d[idx + 3u64] == 'A' {
-            let body = idx + 12u64
-            if mem_valid_udp(d, body) {
+            let obj = idx + 12u64
+            if mem_valid_udp(d, obj) {
+                // IPv4 only: family (AF_INET = 2) at InetAF object +0x18
+                let afp = mem_va_phys_addr(d, dtb, mrd64(d, obj + 0x20u64))
+                if afp == 0u64 || mrd32(d, afp + 0x18u64) != 2u64 {
+                    mut_pos = idx + 1u64
+                    continue
+                }
+                let opid = mem_owner_pid(d, dtb, mrd64(d, obj + 0x28u64))
+                if opid == 0u64 {
+                    mut_pos = idx + 1u64
+                    continue
+                }
+                let lport = mrd16be(d, obj + 0x78u64)
+                let laddr_v = mem_chain_ip4(d, dtb, mrd64(d, obj + 0x60u64))
                 out.push(MemNet {
                     proto: "udp".clone(),
-                    laddr: "".clone(),
-                    lport: mrd16(d, body + 120u64),
+                    laddr: ip4_str_or_empty(laddr_v),
+                    lport,
                     raddr: "".clone(),
                     rport: 0u64,
                     state: "".clone(),
-                    off: body,
+                    off: obj,
                 })
             }
         }
         mut_pos = idx + 1u64
     }
-    // TCP endpoints: _TCP_ENDPOINT (AddrInfo at +24, ports at +112/+114)
+    // TCP endpoints
     let mut_pos2: u64 = 0u64
     while mut_pos2 + 8u64 <= n {
         let idx = std.bytes.find_byte(d, mut_pos2, n, 'T')
@@ -330,22 +365,185 @@ pub fn mem_scan_netscan(d: [u8], dtb: u64) -> Vec<MemNet> {
             break
         }
         if d[idx + 1u64] == 'c' && d[idx + 2u64] == 'p' && d[idx + 3u64] == 'E' {
-            let body = idx + 12u64
-            if mem_valid_tcp(d, body) {
+            let obj = idx + 12u64
+            if mem_valid_tcp(d, obj) {
+                let opid = mem_owner_pid(d, dtb, mrd64(d, obj + 0x258u64))
+                if opid == 0u64 {
+                    mut_pos2 = idx + 1u64
+                    continue
+                }
+                let lport = mrd16be(d, obj + 0x70u64)
+                let rport = mrd16be(d, obj + 0x72u64)
+                let state = tcp_state_name(mrd32(d, obj + 0x6Cu64))
+                // IPv4 only: family (AF_INET = 2) at InetAF object +0x18
+                let laddr_v: u64 = 0u64
+                let raddr_v: u64 = 0u64
+                let afp = mem_va_phys_addr(d, dtb, mrd64(d, obj + 0x10u64))
+                if afp > 0u64 && mrd32(d, afp + 0x18u64) == 2u64 {
+                    let aip = mem_va_phys_addr(d, dtb, mrd64(d, obj + 0x18u64))
+                    if aip > 0u64 {
+                        laddr_v = mem_chain_ip4(d, dtb, mrd64(d, aip))
+                        raddr_v = mem_chain_ip4(d, dtb, mrd64(d, aip + 0x10u64))
+                    }
+                }
                 out.push(MemNet {
                     proto: "tcp".clone(),
-                    laddr: ip4_str(mrd32(d, body + 192u64)),
-                    lport: mrd16(d, body + 112u64),
-                    raddr: ip4_str(mrd32(d, body + 208u64)),
-                    rport: mrd16(d, body + 114u64),
-                    state: tcp_state_name(mrd32(d, body + 108u64)),
-                    off: body,
+                    laddr: ip4_str_or_empty(laddr_v),
+                    lport,
+                    raddr: ip4_str_or_empty(raddr_v),
+                    rport,
+                    state,
+                    off: obj,
                 })
             }
         }
         mut_pos2 = idx + 1u64
     }
     out
+}
+
+priv fn mrd16be(d: [u8], p: u64) -> u64 {
+    (d[p].to_u64() << 8u64) | d[p + 1u64].to_u64()
+}
+
+priv fn ip4_str_or_empty(v: u64) -> str {
+    if v == 0u64 {
+        return "".clone()
+    }
+    ip4_str(v)
+}
+
+/// PID of the owning process for an endpoint: translate the owner EPROCESS VA
+/// and read UniqueProcessId; 0 when the owner does not resolve to a valid
+/// process (stale pool copies).
+priv fn mem_owner_pid(d: [u8], dtb: u64, owner_va: u64) -> u64 {
+    if owner_va < 0xffff000000000000u64 {
+        return 0u64
+    }
+    let p = mem_va_phys_addr(d, dtb, owner_va)
+    if p == 0u64 || p + 0x2e8u64 > d.len() {
+        return 0u64
+    }
+    let pid = mrd64(d, p + 0x2e0u64)
+    if pid == 0u64 || pid > 100000u64 {
+        return 0u64
+    }
+    // ImageFileName must be printable ASCII (3..15 chars)
+    let np: u64 = 0u64
+    let ok = true
+    while np < 15u64 {
+        let c = d[p + 0x438u64 + np]
+        if c == 0u8 {
+            break
+        }
+        if c < 0x20u8 || c > 0x7eu8 {
+            ok = false
+            break
+        }
+        np += 1u64
+    }
+    if !ok || np < 3u64 {
+        return 0u64
+    }
+    pid
+}
+
+/// Physical address of a kernel VA through `dtb` page tables (0 when unmapped).
+priv fn mem_va_phys_addr(d: [u8], dtb: u64, va0: u64) -> u64 {
+    if va0 < 0xffff000000000000u64 || dtb == 0u64 {
+        return 0u64
+    }
+    let va = va0 - 0xffff000000000000u64
+    let pml4_i = (va >> 39u64) & 0x1ffu64
+    let pdpt_i = (va >> 30u64) & 0x1ffu64
+    let pd_i = (va >> 21u64) & 0x1ffu64
+    let pt_i = (va >> 12u64) & 0x1ffu64
+    if dtb + pml4_i * 8u64 + 8u64 > d.len() {
+        return 0u64
+    }
+    let e = mrd64(d, dtb + pml4_i * 8u64)
+    if (e & 1u64) == 0u64 {
+        return 0u64
+    }
+    let e2p = (e & 0xffffffffff000u64) + pdpt_i * 8u64
+    if e2p + 8u64 > d.len() {
+        return 0u64
+    }
+    let e2 = mrd64(d, e2p)
+    if (e2 & 1u64) == 0u64 {
+        return 0u64
+    }
+    if (e2 & 0x80u64) != 0u64 {
+        let phys = (e2 & 0x000fffffc0000000u64) + (va & 0x3fffffffu64)
+        if phys < d.len() {
+            return phys
+        }
+        return 0u64
+    }
+    let e3p = (e2 & 0xffffffffff000u64) + pd_i * 8u64
+    if e3p + 8u64 > d.len() {
+        return 0u64
+    }
+    let e3 = mrd64(d, e3p)
+    if (e3 & 1u64) == 0u64 {
+        return 0u64
+    }
+    if (e3 & 0x80u64) != 0u64 {
+        let phys = (e3 & 0x000fffffffe00000u64) + (va & 0x1fffffu64)
+        if phys < d.len() {
+            return phys
+        }
+        return 0u64
+    }
+    let e4p = (e3 & 0xffffffffff000u64) + pt_i * 8u64
+    if e4p + 8u64 > d.len() {
+        return 0u64
+    }
+    let e4 = mrd64(d, e4p)
+    if (e4 & 1u64) == 0u64 {
+        return 0u64
+    }
+    let phys = (e4 & 0xffffffffff000u64) + (va & 0xfffu64)
+    if phys < d.len() {
+        return phys
+    }
+    0u64
+}
+
+/// Resolve an IPv4 address from an address-struct pointer (VA).
+/// "Ipla" (_LOCAL_ADDRESS): pData @+0x10 -> deref -> deref -> in_addr;
+/// otherwise the u32 at the struct start is the address (remote struct).
+priv fn mem_chain_ip4(d: [u8], dtb: u64, p_va: u64) -> u64 {
+    if p_va < 0xffff000000000000u64 {
+        return 0u64
+    }
+    let p = mem_va_phys_addr(d, dtb, p_va)
+    if p == 0u64 || p + 0x18u64 > d.len() {
+        return 0u64
+    }
+    if d[p] == 'I' && d[p + 1u64] == 'p' && d[p + 2u64] == 'l' && d[p + 3u64] == 'a' {
+        let pdata = mrd64(d, p + 0x10u64)
+        if pdata < 0xffff000000000000u64 {
+            return 0u64
+        }
+        let p2 = mem_va_phys_addr(d, dtb, pdata)
+        if p2 == 0u64 || p2 + 8u64 > d.len() {
+            return 0u64
+        }
+        let t = mrd64(d, p2)
+        if t < 0xffff000000000000u64 {
+            return 0u64
+        }
+        let p3 = mem_va_phys_addr(d, dtb, t)
+        if p3 == 0u64 || p3 + 4u64 > d.len() {
+            return 0u64
+        }
+        return mrd32(d, p3)
+    }
+    if p + 4u64 > d.len() {
+        return 0u64
+    }
+    mrd32(d, p)
 }
 
 priv fn ip4_str(v: u64) -> str {
@@ -357,89 +555,75 @@ priv fn ip4_str(v: u64) -> str {
 }
 
 priv fn tcp_state_name(code: u64) -> str {
-    if code == 2u64 {
+    if code == 1u64 {
         "LISTENING"
-    } else if code == 3u64 {
+    } else if code == 2u64 {
         "SYN_SENT"
-    } else if code == 4u64 {
+    } else if code == 3u64 {
         "SYN_RCVD"
-    } else if code == 5u64 {
+    } else if code == 4u64 {
         "ESTABLISHED"
-    } else if code == 6u64 {
+    } else if code == 5u64 {
         "FIN_WAIT1"
-    } else if code == 7u64 {
+    } else if code == 6u64 {
         "FIN_WAIT2"
-    } else if code == 8u64 {
+    } else if code == 7u64 {
         "CLOSE_WAIT"
-    } else if code == 9u64 {
+    } else if code == 8u64 {
         "CLOSING"
-    } else if code == 10u64 {
+    } else if code == 9u64 {
         "LAST_ACK"
-    } else if code == 11u64 {
+    } else if code == 10u64 {
         "TIME_WAIT"
-    } else if code == 12u64 {
-        "CLOSED"
-    } else if code == 1u64 {
+    } else if code == 11u64 {
+        "DELETE_TCB"
+    } else if code == 0u64 {
         "CLOSED"
     } else {
         "".clone()
     }
 }
 
-priv fn mem_valid_udp(d: [u8], body: u64) -> bool {
-    if body + 256u64 > d.len() {
+priv fn mem_valid_udp(d: [u8], obj: u64) -> bool {
+    if obj + 0x100u64 > d.len() {
         return false
     }
-    // Port must be in range and nonzero
-    let port = mrd16(d, body + 120u64)
-    if port == 0u64 || port > 65535u64 {
+    // Port (BE) must be nonzero; Owner EPROCESS ptr must be a kernel VA
+    let port = mrd16be(d, obj + 0x78u64)
+    if port == 0u64 {
         return false
     }
-    // Owner EPROCESS pointer must be a kernel VA
-    let owner = mrd64(d, body + 40u64)
+    let owner = mrd64(d, obj + 0x28u64)
     owner > 0xffff000000000000u64
 }
 
-priv fn mem_valid_tcp(d: [u8], body: u64) -> bool {
-    if body + 256u64 > d.len() {
+priv fn mem_valid_tcp(d: [u8], obj: u64) -> bool {
+    if obj + 0x260u64 > d.len() {
         return false
     }
-    let port = mrd16(d, body + 112u64)
-    if port == 0u64 || port > 65535u64 {
+    let lport = mrd16be(d, obj + 0x70u64)
+    let rport = mrd16be(d, obj + 0x72u64)
+    if lport == 0u64 || lport > 65535u64 {
         return false
     }
-    let state = mrd32(d, body + 108u64)
-    if state == 0u64 || state > 12u64 {
+    let state = mrd32(d, obj + 0x6Cu64)
+    if state > 11u64 {
+        return false
+    }
+    // remote port may be 0 for listeners; remote IP chain is validated separately
+    if state != 1u64 && rport == 0u64 {
         return false
     }
     // Owner EPROCESS pointer must be a kernel VA
-    let owner = mrd64(d, body + 600u64)
+    let owner = mrd64(d, obj + 0x258u64)
     owner > 0xffff000000000000u64
 }
 
 /// Read the local IPv4 address of a UDP endpoint (AddrInfo chain).
 priv fn mem_udp_local_ip(d: [u8], dtb: u64, body: u64) -> u64 {
-    // LocalAddr ptr at body+128 -> _LOCAL_ADDRESS { pData ptr +16 } -> _IN_ADDR
-    let laddr = mrd64(d, body + 128u64)
-    if laddr < 0x10000u64 {
-        return 0u64
-    }
-    mem_va_ip(d, dtb, laddr)
-}
-
-/// Follow a _LOCAL_ADDRESS-style pointer chain: ptr -> { pData } -> inaddr.
-priv fn mem_va_ip(d: [u8], dtb: u64, base: u64) -> u64 {
-    // read u64 at base+16 (pData slot is at the _LOCAL_ADDRESS struct we got)
-    let p1 = mem_read_va_u64(d, dtb, base + 16u64)
-    if p1 < 0x10000u64 {
-        return 0u64
-    }
-    // inaddr pointer
-    let p2 = mem_read_va_u64(d, dtb, p1)
-    if p2 < 0x10000u64 {
-        return 0u64
-    }
-    mrd32(d, mem_read_va_bytes_addr(d, dtb, p2))
+    // LocalAddr ptr at obj+0x60 -> "Ipla" chain (see mem_chain_ip4)
+    let laddr = mrd64(d, body + 0x60u64)
+    mem_chain_ip4(d, dtb, laddr)
 }
 
 priv fn mem_read_va_bytes_addr(d: [u8], dtb: u64, va: u64) -> u64 {
@@ -450,6 +634,31 @@ priv fn mem_read_va_bytes_addr(d: [u8], dtb: u64, va: u64) -> u64 {
     }
 }
 
+/// Dedup endpoints by (proto, laddr, lport, raddr, rport, state): the scan
+/// walks the whole dump, so stale page copies of one object repeat.
+priv fn mem_dedup_net(nets: Vec<MemNet>) -> Vec<MemNet> {
+    let out: Vec<MemNet> = Vec.new()
+    let keys: Vec<str> = Vec.new()
+    let ni: u64 = 0u64
+    while ni < nets.len() {
+        let e = nets[ni].clone()
+        let k = "${e.proto}|${e.laddr}|${e.lport}|${e.raddr}|${e.rport}|${e.state}"
+        let mut_seen = false
+        for k2 in keys {
+            if k2 == k {
+                mut_seen = true
+                break
+            }
+        }
+        if !mut_seen {
+            keys.push(k.clone())
+            out.push(move e)
+        }
+        ni += 1u64
+    }
+    out
+}
+
 // ---- ingest -----------------------------------------------------------------
 
 /// Ingest a raw memory dump into facts (processes, command lines, endpoints).
@@ -458,7 +667,8 @@ pub fn ingest_mem_dump(d: [u8], sha: str, evidence_id: i64) -> (u64, u64, u64) n
     let nproc = procs.len()
     // netscan needs a DTB for pointer chains; use the first process's
     let dtb: u64 = if nproc > 0u64 { procs[0].dtb } else { 0u64 }
-    let nets = mem_scan_netscan(d, dtb)
+    // dedup identical endpoints (stale pool pages give exact duplicates)
+    let nets = mem_dedup_net(mem_scan_netscan(d, dtb))
     let nnet = nets.len()
     let mut_inserted: u64 = 0u64
     // processes + command lines

@@ -526,6 +526,60 @@ pub fn analyze_reg() -> NormStats needs { sql.Db } fails { sql.Error } {
 }
 
 
+/// Normalize executed-program registry facts (shimcache, userassist, amcache) into File
+/// entities with execution edges to the host. Complements `analyze_reg`.
+pub fn analyze_reg_artifacts() -> NormStats needs { sql.Db } fails { sql.Error } {
+    let n_ent: u64 = 0u64
+    let n_edge: u64 = 0u64
+    let n_facts: u64 = 0u64
+    let shim = sql"SELECT id, attrs, COALESCE(time_ns, 0) AS time_ns FROM facts WHERE kind = 'win.reg.shimcache' ORDER BY id".query_as<RegFact>()?
+    for f in shim {
+        n_facts += 1u64
+        let hostname = attr_field(f.attrs.clone(), "host".clone()) ?? "unknown".clone()
+        let tns = f.time_ns
+        let fid = f.id
+        let (host_id, hnew) = entity_upsert("Host", key_host(hostname.clone()), .None, hostname.clone())?
+        if hnew { n_ent += 1u64 }
+        let path = attr_field(f.attrs.clone(), "path".clone()) ?? "".clone()
+        if !path.is_empty() {
+            let (file_id, fnew) = entity_upsert("File", key_path(hostname.clone(), path.clone()), .Some(host_id), leaf(path.clone()))?
+            if fnew { n_ent += 1u64 }
+            if edge_insert(file_id, host_id, "executed_on", fid, "norm.reg.shimcache", 1.0f64, true, tns)? { n_edge += 1u64 }
+        }
+    }
+    let ua = sql"SELECT id, attrs, COALESCE(time_ns, 0) AS time_ns FROM facts WHERE kind = 'win.reg.userassist' ORDER BY id".query_as<RegFact>()?
+    for f in ua {
+        n_facts += 1u64
+        let hostname = attr_field(f.attrs.clone(), "host".clone()) ?? "unknown".clone()
+        let tns = f.time_ns
+        let fid = f.id
+        let (host_id, hnew) = entity_upsert("Host", key_host(hostname.clone()), .None, hostname.clone())?
+        if hnew { n_ent += 1u64 }
+        let path = attr_field(f.attrs.clone(), "program_decoded".clone()) ?? "".clone()
+        if !path.is_empty() {
+            let (file_id, fnew) = entity_upsert("File", key_path(hostname.clone(), path.clone()), .Some(host_id), leaf(path.clone()))?
+            if fnew { n_ent += 1u64 }
+            if edge_insert(file_id, host_id, "ran_on", fid, "norm.reg.userassist", 1.0f64, false, tns)? { n_edge += 1u64 }
+        }
+    }
+    let am = sql"SELECT id, attrs, COALESCE(time_ns, 0) AS time_ns FROM facts WHERE kind = 'win.reg.amcache' ORDER BY id".query_as<RegFact>()?
+    for f in am {
+        n_facts += 1u64
+        let hostname = attr_field(f.attrs.clone(), "host".clone()) ?? "unknown".clone()
+        let tns = f.time_ns
+        let fid = f.id
+        let (host_id, hnew) = entity_upsert("Host", key_host(hostname.clone()), .None, hostname.clone())?
+        if hnew { n_ent += 1u64 }
+        let path = attr_field(f.attrs.clone(), "path".clone()) ?? "".clone()
+        if !path.is_empty() {
+            let (file_id, fnew) = entity_upsert("File", key_path(hostname.clone(), path.clone()), .Some(host_id), leaf(path.clone()))?
+            if fnew { n_ent += 1u64 }
+            if edge_insert(file_id, host_id, "executed_on", fid, "norm.reg.amcache", 1.0f64, true, tns)? { n_edge += 1u64 }
+        }
+    }
+    NormStats { entities: n_ent, edges: n_edge, facts_scanned: n_facts }
+}
+
 @derive(sql.Row)
 priv struct UsnFact {
     id: i64
@@ -693,6 +747,59 @@ pub fn analyze_prefetch() -> NormStats needs { sql.Db } fails { sql.Error } {
             if fnew { n_ent += 1u64 }
             if edge_insert(fid2, host_id, "prefetched", f.id, "norm.prefetch", 1.0f64, true, f.time_ns)? { n_edge += 1u64 }
         }
+    }
+    NormStats { entities: n_ent, edges: n_edge, facts_scanned: n_facts }
+}
+
+
+@derive(sql.Row)
+priv struct BrFact {
+    id: i64
+    attrs: str
+    time_ns: i64
+}
+
+/// Normalize browser facts: Domain entity per visited host (from the URL
+/// host hint) with a visited_from edge to the endpoint host when known.
+/// The browsing user is unknown from History alone, so no User edges here.
+pub fn analyze_browser() -> NormStats needs { sql.Db } fails { sql.Error } {
+    let n_ent: u64 = 0u64
+    let n_edge: u64 = 0u64
+    let n_facts: u64 = 0u64
+    let facts = sql"SELECT id, attrs, COALESCE(time_ns, 0) AS time_ns FROM facts WHERE kind = 'browser.url.visit' ORDER BY id".query_as<BrFact>()?
+    for f in facts {
+        n_facts += 1u64
+        let hh = attr_field(f.attrs.clone(), "host_hint".clone()) ?? "".clone()
+        let hostname = attr_field(f.attrs.clone(), "host".clone()) ?? "unknown".clone()
+        if hh.is_empty() {
+            continue
+        }
+        // skip bare IPs here? keep them as Domain too (UI can filter); but an
+        // IP literal is an Endpoint — normalize it as such.
+        if is_ipv4(hh.clone()) {
+            let host_id0 = entity_upsert("Host", key_host(hostname.clone()), .None, hostname.clone())?
+            if host_id0.1 { n_ent += 1u64 }
+            let host_id = host_id0.0
+            let ip: str = match attr_field(f.attrs.clone(), "host_hint".clone()) {
+                .Some(x) => x,
+                .None => hh.clone(),
+            }
+            let portix = std.text.find_byte_from(ip, 0u64, |c| c == 58u8)
+            let addr = match portix {
+                .Some(k) => ip[0u64..k].clone(),
+                .None => ip.clone(),
+            }
+            let (ep_id, epnew) = entity_upsert("Endpoint", key_ip(addr.clone()), .None, addr.clone())?
+            if epnew { n_ent += 1u64 }
+            if edge_insert(ep_id, host_id, "visited_from", f.id, "norm.browser", 1.0f64, false, f.time_ns)? { n_edge += 1u64 }
+            continue
+        }
+        let host_id0 = entity_upsert("Host", key_host(hostname.clone()), .None, hostname.clone())?
+        if host_id0.1 { n_ent += 1u64 }
+        let host_id = host_id0.0
+        let (dom_id, dnew) = entity_upsert("Domain", key_domain(hh.clone()), .None, hh.clone())?
+        if dnew { n_ent += 1u64 }
+        if edge_insert(dom_id, host_id, "visited_from", f.id, "norm.browser", 1.0f64, false, f.time_ns)? { n_edge += 1u64 }
     }
     NormStats { entities: n_ent, edges: n_edge, facts_scanned: n_facts }
 }

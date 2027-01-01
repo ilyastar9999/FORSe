@@ -250,6 +250,66 @@ pub fn regf_get(d: [u8], nk: u64, name: str) -> Option<RegfVal> {
     .None
 }
 
+/// Full value data of the `vk` record behind `v`, without the REGF_MAX_VALUE cap.
+/// Reassembles "big data" values (data length > 0x3fd8): the data cell then holds a
+/// `db` record (signature 'db' + u16 segment count + u32 offset of the segment list).
+pub fn regf_val_full(d: [u8], v: RegfVal) -> Vec<u8> {
+    let out = Vec.new()
+    if v.vk + 12u64 > d.len() {
+        return out
+    }
+    let ds = rd32(d, v.vk + 4u64)
+    let doref = rd32(d, v.vk + 8u64)
+    let inline = (ds & 0x80000000u64) != 0u64
+    let vlen = ds & 0x7fffffffu64
+    if vlen == 0u64 || vlen > 104857600u64 {
+        return out
+    }
+    if inline {
+        let cap: u64 = if vlen < 4u64 { vlen } else { 4u64 }
+        let k: u64 = 0u64
+        while k < cap && v.vk + 8u64 + k < d.len() {
+            out.push(d[v.vk + 8u64 + k])
+            k += 1u64
+        }
+        return out
+    }
+    if vlen > 0x3fd8u64 {
+        let da = REGF_HBIN_BASE + doref + 4u64
+        if da + 8u64 <= d.len() && d[da] == 0x64u8 && d[da + 1u64] == 0x62u8 {
+            let nseg = rd16(d, da + 2u64)
+            let list = REGF_HBIN_BASE + 4u64 + rd32(d, da + 4u64)
+            let left = vlen
+            let i: u64 = 0u64
+            while i < nseg && left > 0u64 {
+                let so = REGF_HBIN_BASE + 4u64 + rd32(d, list + i * 4u64)
+                let cap: u64 = if left < 0x3fd8u64 { left } else { 0x3fd8u64 }
+                if so + cap <= d.len() {
+                    let k: u64 = 0u64
+                    while k < cap {
+                        out.push(d[so + k])
+                        k += 1u64
+                    }
+                    left -= cap
+                } else {
+                    i = nseg
+                }
+                i += 1u64
+            }
+        }
+        return out
+    }
+    let da = REGF_HBIN_BASE + doref + 4u64
+    if da + vlen <= d.len() {
+        let k: u64 = 0u64
+        while k < vlen {
+            out.push(d[da + k])
+            k += 1u64
+        }
+    }
+    out
+}
+
 test "regf reads the lab SYSTEM hive services" {
     provide { std.sys.Host } {
         let lab = std.sys.Env.var("FORSE_LAB") ?? "/srv/forse-lab"
