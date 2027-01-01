@@ -1,0 +1,233 @@
+/// CASE/UCO JSON export: entities -> UCO objects, edges -> uco-relationship,
+/// findings -> forse:Finding, marks -> forse:Mark, case metadata -> forse:Case.
+/// Simplified CASE profile: every node carries `@id` and `@type`; FORSe-specific
+/// classes live under the `forse:` prefix.
+namespace forse.core
+
+@derive(sql.Row)
+priv struct ExEntity {
+    id: i64
+    kind: str
+    key: str
+    label: str
+    attrs: str
+}
+
+@derive(sql.Row)
+priv struct ExEdge {
+    id: i64
+    src: i64
+    dst: i64
+    relation: str
+    confidence: f64
+    hard: i64
+    t_ns: Option<i64>
+}
+
+@derive(sql.Row)
+priv struct ExFinding {
+    id: i64
+    severity: str
+    title: str
+    attack: str
+    rule: str
+    facts: str
+    edges: str
+    t_ns: Option<i64>
+}
+
+@derive(sql.Row)
+priv struct ExFact {
+    id: i64
+    kind: str
+    locator: str
+    plugin: str
+    attrs: str
+}
+
+@derive(sql.Row)
+priv struct ExIdKey {
+    id: i64
+    key: str
+}
+
+@derive(sql.Row)
+priv struct ExMark {
+    id: i64
+    kind: str
+    target: str
+    note: str
+    created_at: str
+}
+
+/// Map a FORSe entity kind to a UCO class in the simplified profile.
+pub fn uco_type_for(kind: str) -> str {
+    if kind == "User" {
+        "uco-identity:Identity".clone()
+    } else if kind == "Host" {
+        "uco-object:Device".clone()
+    } else if kind == "Process" {
+        "uco-observable:Process".clone()
+    } else if kind == "File" {
+        "uco-observable:File".clone()
+    } else if kind == "Flow" {
+        "uco-observable:NetworkFlow".clone()
+    } else if kind == "Endpoint" {
+        "uco-observable:NetworkEndpoint".clone()
+    } else if kind == "Service" {
+        "uco-observable:Service".clone()
+    } else if kind == "Task" {
+        "uco-observable:Task".clone()
+    } else if kind == "RegistryKey" {
+        "uco-observable:WindowsRegistryKey".clone()
+    } else if kind == "LogonSession" {
+        "forse:LogonSession".clone()
+    } else if kind == "Log" {
+        "forse:Log".clone()
+    } else if kind == "Domain" {
+        "forse:Domain".clone()
+    } else {
+        "uco-object:UcoObject".clone()
+    }
+}
+
+/// Export the open case as a single CASE JSON document.
+pub fn case_json(case_name: str) -> str needs { sql.Db } fails { sql.Error } {
+    let out = std.bytes.Bytes.new()
+    let c = counts()?
+    out.push_str("{\"@context\":{")
+    out.push_str("\"uco-core\":\"https://ontology.unifiedcyberontology.org/uco/core\",")
+    out.push_str("\"uco-identity\":\"https://ontology.unifiedcyberontology.org/uco/identity\",")
+    out.push_str("\"uco-object\":\"https://ontology.unifiedcyberontology.org/uco/object\",")
+    out.push_str("\"uco-observable\":\"https://ontology.unifiedcyberontology.org/uco/observable\",")
+    out.push_str("\"uco-relationship\":\"https://ontology.unifiedcyberontology.org/uco/relationship\",")
+    out.push_str("\"uco-location\":\"https://ontology.unifiedcyberontology.org/uco/location\",")
+    out.push_str("\"forse\":\"https://github.com/ilyastar9999/FORSe/ontology#\"},\"@graph\":[")
+
+    // ---- case node -------------------------------------------------------
+    out.push_str("{\"@id\":\"forse:case\",\"@type\":\"forse:Case\",\"name\":\"${jstr(case_name)}\",")
+    out.push_str("\"forse:counts\":{\"evidence\":${c.evidence},\"facts\":${c.facts},\"entities\":${c.entities},\"edges\":${c.edges},\"findings\":${c.findings}}}")
+
+    // ---- entities --------------------------------------------------------
+    let ents = sql"SELECT id, kind, key, label, attrs FROM entities ORDER BY id".query_as<ExEntity>()?
+    for e in ents {
+        out.push_str(",{\"@id\":\"${jstr(e.key.clone())}\",\"@type\":\"${jstr(uco_type_for(e.kind.clone()))}\",")
+        out.push_str("\"forse:entityKind\":\"${jstr(e.kind.clone())}\",\"uco-core:name\":\"${jstr(e.label.clone())}\"")
+        out.push_str(",\"forse:entityId\":${e.id}")
+        // attrs column is already a JSON object from the parsers; embed as-is
+        if e.attrs.len() > 2u64 {
+            out.push_str(",\"forse:attributes\":")
+            out.push_str(e.attrs.clone())
+        }
+        out.push_str("}")
+    }
+
+    // ---- edges -----------------------------------------------------------
+    let edgs = sql"SELECT id, src, dst, relation, confidence, hard, t_ns FROM edges ORDER BY id".query_as<ExEdge>()?
+    let edmap = sql"SELECT id, key FROM entities".query_as<ExIdKey>()?
+    // entity ids are dense 1..N by AUTOINCREMENT; build id -> key lookup
+    let mut_keys: Vec<str> = Vec.new()
+    for m in edmap {
+        mut_keys.push(m.key.clone())
+        let _ = m.id
+    }
+    // entity with numeric id i -> mut_keys[i-1]
+    for ed in edgs {
+        let src_key = if ed.src >= 1i64 && ed.src <= mut_keys.len().to_i64() { mut_keys[(ed.src - 1i64).to_u64()].clone() } else { "forse:unknown".clone() }
+        let dst_key = if ed.dst >= 1i64 && ed.dst <= mut_keys.len().to_i64() { mut_keys[(ed.dst - 1i64).to_u64()].clone() } else { "forse:unknown".clone() }
+        let hard = if ed.hard != 0i64 { "true" } else { "false" }
+        out.push_str(",{\"@id\":\"forse:relationship-${ed.id}\",\"@type\":\"uco-relationship:Relationship\",")
+        out.push_str("\"uco-relationship:kindOfRelationship\":\"${jstr(ed.relation.clone())}\",")
+        out.push_str("\"uco-relationship:source\":\"${jstr(src_key)}\",\"uco-relationship:target\":\"${jstr(dst_key)}\",")
+        out.push_str("\"forse:hard\":${hard},\"forse:confidence\":${ed.confidence}")
+        if ed.t_ns is .Some(t) {
+            out.push_str(",\"forse:timeNs\":${t}")
+        }
+        out.push_str("}")
+    }
+
+    // ---- findings (with referenced facts and edges) ----------------------
+    let finds = sql"SELECT id, severity, title, attack, rule, facts, edges, t_ns FROM findings ORDER BY id".query_as<ExFinding>()?
+    for f in finds {
+        out.push_str(",{\"@id\":\"forse:finding-${f.id}\",\"@type\":\"forse:Finding\",")
+        out.push_str("\"forse:severity\":\"${jstr(f.severity.clone())}\",\"uco-core:description\":\"${jstr(f.title.clone())}\",")
+        out.push_str("\"forse:attack\":\"${jstr(f.attack.clone())}\",\"forse:rule\":\"${jstr(f.rule.clone())}\"")
+        if f.t_ns is .Some(t) {
+            out.push_str(",\"forse:timeNs\":${t}")
+        }
+        out.push_str(",\"forse:facts\":[")
+        let fids = parse_id_list(f.facts.clone())
+        let first = true
+        for fid in fids {
+            let frows = sql"SELECT id, kind, locator, plugin, attrs FROM facts WHERE id = ${fid}".query_as<ExFact>()?
+            for fr in frows {
+                if !first { out.push_str(",") }
+            first = false
+                out.push_str("{\"@id\":\"forse:fact-${fr.id}\",\"@type\":\"forse:Fact\",\"forse:kind\":\"${jstr(fr.kind.clone())}\",")
+                out.push_str("\"forse:locator\":\"${jstr(fr.locator.clone())}\",\"forse:plugin\":\"${jstr(fr.plugin.clone())}\"")
+                out.push_str(",\"forse:attributes\":")
+                out.push_str(fr.attrs.clone())
+                out.push_str("}")
+            }
+        }
+        out.push_str("],\"forse:edges\":[")
+        let firste = true
+        for eid in parse_id_list(f.edges.clone()) {
+            if !firste { out.push_str(",") }
+            firste = false
+            out.push_str("\"forse:relationship-${eid}\"")
+        }
+        out.push_str("]}")
+    }
+
+    // ---- marks -----------------------------------------------------------
+    let mks = sql"SELECT id, kind, target, note, created_at FROM marks ORDER BY id".query_as<ExMark>()?
+    for mk in mks {
+        out.push_str(",{\"@id\":\"forse:mark-${mk.id}\",\"@type\":\"forse:Mark\",\"forse:markKind\":\"${jstr(mk.kind.clone())}\",")
+        out.push_str("\"forse:target\":\"${jstr(mk.target.clone())}\",\"uco-core:description\":\"${jstr(mk.note.clone())}\",")
+        out.push_str("\"forse:createdAt\":\"${jstr(mk.created_at.clone())}\"}")
+    }
+
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+test "uco_type_for mapping" {
+    assert uco_type_for("User") == "uco-identity:Identity"
+    assert uco_type_for("Host") == "uco-object:Device"
+    assert uco_type_for("Process") == "uco-observable:Process"
+    assert uco_type_for("Flow") == "uco-observable:NetworkFlow"
+    assert uco_type_for("LogonSession") == "forse:LogonSession"
+    assert uco_type_for("Mystery") == "uco-object:UcoObject"
+}
+
+test "case_json round-trips as JSON" {
+    provide { std.sys.Clock.Test } {
+        let t = std.test.TempDir.with_prefix("forse-export")?
+        defer t.close_quiet()
+        let db = t.join("case.db")?
+        provide { sql.sqlite.Open(db, .{}) } {
+            forse.core.init_schema()?
+            let _ = forse.core.insert_fact("f1", "win.evtx.4624", 1i64, "sha123:1", .Some(1700000000000000000i64), "event", "test", "{\"user\":\"alice\",\"host\":\"DC01\"}", 1.0f64)?
+            let (uid, _) = forse.core.entity_upsert("User", "user:s-1-5-20", .None, "alice".clone())?
+            let (hid, _) = forse.core.entity_upsert("Host", "host:DC01", .None, "DC01".clone())?
+            let _ = forse.core.edge_insert(uid, hid, "logon", 1i64, "test.rule", 1.0f64, true, 1700000000000000000i64)?
+            let _ = forse.core.finding_add("high", "suspicious logon", "[\"T1078\"]", "test.rule", "[1]", 1700000000000000000i64)?
+            let _ = forse.core.mark_add("entity", "user:s-1-5-20", "check this")?
+            let js = forse.core.case_json("mini")?
+            // valid JSON: std.json parses it back as a generic object
+            let cur = std.json.Cursor.new(std.bytes.of_str(js).view_of())
+            let g = cur.field("@graph")?
+            let _ = g
+            // key structural fields present
+            assert js.contains("\"@context\"")
+            assert js.contains("\"@id\":\"user:s-1-5-20\"")
+            assert js.contains("\"@type\":\"uco-identity:Identity\"")
+            assert js.contains("\"@type\":\"uco-relationship:Relationship\"")
+            assert js.contains("\"@type\":\"forse:Finding\"")
+            assert js.contains("\"@type\":\"forse:Mark\"")
+            assert js.contains("\"@type\":\"forse:Case\"")
+            assert js.contains("\"uco-core:name\":\"alice\"")
+        }
+    }
+}

@@ -54,6 +54,12 @@ DNS-слушатель `127.0.0.1:53`; ≥12 malfind-кандидатов (priva
 (`corr.log_cleared`, 2× `corr.local_admin_add`); sigma-находки = 3
 (`sigma_clear_security_log`, `sigma_new_local_admin`, `sigma_rdp_login`).
 
+Дополнительно сценарий проверяет Ф5-экспорт и serve (см. `export-case`,
+`serve`, `mark`/`marks` в корневом README): CASE-JSON экспорт кейса валиден,
+marks попадают в `case.json` и HTML-отчёт, HTTP API на 127.0.0.1 отдаёт
+`/`, `/api/findings`, `/api/facts`, `/api/entities`, `/api/graph`,
+`/api/evidence` (сетевые вызовы — вне blood test, руками/curl).
+
 ### linux-ext4 → snapshots/linux.json
 Образ 48 MB собирается в `/tmp/forse-real-tests/linux-ext4.img`:
 `/var/log/auth.log` (5 Failed password с 5 разных IP + 1 Accepted с нового IP)

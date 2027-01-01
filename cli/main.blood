@@ -3,7 +3,7 @@ namespace forse.cli
 
 pub const FORSE_VERSION: str = "0.1.0"
 
-const USAGE: str = "usage:\n  forse new <case-dir>\n  forse add <case-dir> <path>... [--host NAME]\n  forse analyze <case-dir>\n  forse status <case-dir>\n  forse facts <case-dir> [--kind KIND] [--limit N]\n  forse entities <case-dir> [--kind KIND] [--limit N]\n  forse edges <case-dir> [--limit N]\n  forse findings <case-dir> [--severity SEV] [--limit N]\n  forse timeline <case-dir> [--limit N] [--kind K] [--since ISO]\n  forse graph <case-dir> [--format json|dot]\n  forse vectors <case-dir> [--limit N]\n  forse report <case-dir> [-o out.html]\n  forse rules <case-dir> [--dir RULES_DIR]\n  forse rules --check RULES_DIR\n  forse mem <case-dir> <dump>\n  forse mem-vad <case-dir> <dump>\n  forse version"
+const USAGE: str = "usage:\n  forse new <case-dir>\n  forse add <case-dir> <path>... [--host NAME]\n  forse analyze <case-dir>\n  forse status <case-dir>\n  forse facts <case-dir> [--kind KIND] [--limit N]\n  forse entities <case-dir> [--kind KIND] [--limit N]\n  forse edges <case-dir> [--limit N]\n  forse findings <case-dir> [--severity SEV] [--limit N]\n  forse timeline <case-dir> [--limit N] [--kind K] [--since ISO]\n  forse graph <case-dir> [--format json|dot]\n  forse vectors <case-dir> [--limit N]\n  forse report <case-dir> [-o out.html]\n  forse export-case <case-dir> [-o out.json]\n  forse serve <case-dir> [--port 8080] [--host 127.0.0.1]\n  forse mark <case-dir> <entity-key> [-m note]\n  forse marks <case-dir>\n  forse rules <case-dir> [--dir RULES_DIR]\n  forse rules --check RULES_DIR\n  forse mem <case-dir> <dump>\n  forse mem-vad <case-dir> <dump>\n  forse version"
 
 @derive(Copy, Eq, Show)
 pub enum CliError {
@@ -16,7 +16,7 @@ priv fn say(line: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out("${line}\n") ?? ()
 }
 
-priv fn dispatch(cmd: str, argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sql.Db } fails { std.sys.IoError, std.Malformed, std.json.Bad, sql.Error, CliError } {
+priv fn dispatch(cmd: str, argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sql.Db, std.sys.Net } fails { std.sys.IoError, std.Malformed, std.json.Bad, sql.Error, CliError } {
     match cmd {
         "new" => cmd_new(argv)?,
         "add" => cmd_add(argv)?,
@@ -30,6 +30,10 @@ priv fn dispatch(cmd: str, argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.
         "graph" => cmd_graph(argv)?,
         "vectors" => cmd_vectors(argv)?,
         "report" => cmd_report(argv)?,
+        "export-case" => cmd_export_case(argv)?,
+        "serve" => cmd_serve(argv)?,
+        "mark" => cmd_mark(argv)?,
+        "marks" => cmd_marks(argv)?,
         "rules" => cmd_rules(argv)?,
         "mem" => cmd_mem(argv)?,
         "mem-vad" => cmd_mem_vad(argv)?,
@@ -716,6 +720,123 @@ priv fn cmd_report(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
     }
     std.sys.write_text(target.clone(), html)?
     say("report written: ${target} (${html.len()} bytes)")
+    0u8
+}
+
+/// `forse export-case <case-dir> [-o out.json]`: CASE/UCO JSON export.
+priv fn cmd_export_case(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sql.Db } fails { std.sys.IoError, std.Malformed, std.json.Bad, sql.Error, CliError } {
+    if argv.len() < 2u64 {
+        fail CliError.Usage
+    }
+    let dir = argv[1u64].clone()
+    let out_path: Option<str> = .None
+    let i: u64 = 2u64
+    while i < argv.len() {
+        if argv[i] == "-o" && i + 1u64 < argv.len() {
+            out_path = .Some(argv[i + 1u64].clone())
+            i += 2u64
+        } else {
+            fail CliError.Usage
+        }
+    }
+    if !(forse.core.manifest_exists(dir)?) {
+        fail CliError.NotACase
+    }
+    forse.core.init_schema()?
+    let m = forse.core.manifest_load(dir)?
+    let js = forse.core.case_json(m.name)?
+    let target: str = match out_path {
+        .Some(x) => x,
+        .None => std.path.join(dir, "case.json"),
+    }
+    std.sys.write_text(target.clone(), js)?
+    say("case exported (CASE/UCO): ${target} (${js.len()} bytes)")
+    0u8
+}
+
+/// `forse serve <case-dir> [--port 8080] [--host 127.0.0.1]`: read-only HTTP API.
+/// Warning: --host 0.0.0.0 exposes the case API to the whole network.
+priv fn cmd_serve(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sql.Db, std.sys.Net } fails { std.sys.IoError, std.Malformed, std.json.Bad, sql.Error, CliError } {
+    if argv.len() < 2u64 {
+        fail CliError.Usage
+    }
+    let dir = argv[1u64].clone()
+    let port: u16 = 8080u16
+    let host = "127.0.0.1".clone()
+    let i: u64 = 2u64
+    while i < argv.len() {
+        let a = argv[i].clone()
+        if a == "--port" {
+            if i + 1u64 >= argv.len() {
+                fail CliError.Usage
+            }
+            port = (std.num.parse_i64(argv[i + 1u64].clone()) ?? 8080i64).to_u16()
+            i += 2u64
+        } else if a == "--host" {
+            if i + 1u64 >= argv.len() {
+                fail CliError.Usage
+            }
+            host = argv[i + 1u64].clone()
+            i += 2u64
+        } else {
+            fail CliError.Usage
+        }
+    }
+    if !(forse.core.manifest_exists(dir)?) {
+        fail CliError.NotACase
+    }
+    if host == "0.0.0.0" {
+        std.sys.Stdio.eprintln("warning: --host 0.0.0.0 exposes this case (read-only HTTP) to the network; use 127.0.0.1 unless you intend that")
+    }
+    forse.core.init_schema()?
+    forse.core.serve_http(host, port)?
+    0u8
+}
+
+/// `forse mark <case-dir> <entity-key> [-m note]`: save an analyst note.
+priv fn cmd_mark(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sql.Db } fails { std.sys.IoError, std.Malformed, std.json.Bad, sql.Error, CliError } {
+    if argv.len() < 3u64 {
+        fail CliError.Usage
+    }
+    let dir = argv[1u64].clone()
+    let target = argv[2u64].clone()
+    let note = "".clone()
+    let i: u64 = 3u64
+    while i < argv.len() {
+        if argv[i] == "-m" && i + 1u64 < argv.len() {
+            note = argv[i + 1u64].clone()
+            i += 2u64
+        } else {
+            fail CliError.Usage
+        }
+    }
+    if !(forse.core.manifest_exists(dir)?) {
+        fail CliError.NotACase
+    }
+    forse.core.init_schema()?
+    let id = forse.core.mark_add("entity", target, note)?
+    say("mark ${id} saved on ${target}")
+    0u8
+}
+
+/// `forse marks <case-dir>`: list analyst marks.
+priv fn cmd_marks(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sql.Db } fails { std.sys.IoError, std.Malformed, std.json.Bad, sql.Error, CliError } {
+    if argv.len() < 2u64 {
+        fail CliError.Usage
+    }
+    let dir = argv[1u64].clone()
+    if !(forse.core.manifest_exists(dir)?) {
+        fail CliError.NotACase
+    }
+    forse.core.init_schema()?
+    let rows = forse.core.marks_list()?
+    if rows.is_empty() {
+        say("no marks (add with: forse mark <case> <entity-key> [-m note])")
+        return 0u8
+    }
+    for m in rows {
+        say("${m.id}  [${m.kind}] ${m.target}  ${m.note}  (${m.created_at})")
+    }
     0u8
 }
 

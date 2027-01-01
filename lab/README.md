@@ -57,3 +57,29 @@ Listeners on node (script `node:/tmp/forse-c2/start.sh`): `python3 -m http.serve
 - pcap: `node:/tmp/lab.pcap` → `/srv/forse-lab/lab.pcap`.
 
 Artifacts land in `/srv/forse-lab/` (not in git).
+
+## Serving and exporting a case (Ф5)
+
+After a case is analyzed it can be shared or handed off without the GUI:
+
+```sh
+forse serve  /tmp/forse-real-tests/lab.forse --port 8080   # read-only web UI + JSON API on 127.0.0.1
+forse export-case /tmp/forse-real-tests/lab.forse          # writes CASE/UCO case.json into the case dir
+forse mark  <case> <entity-key> -m "note"                  # analyst note (shows up in report + export)
+forse marks <case>                                         # list notes
+```
+
+- `serve` binds `127.0.0.1` by default; `--host 0.0.0.0` exposes the case to
+  the network (a warning is printed). Read-only: no handler mutates the DB.
+- Routes: `/` (HTML: findings/evidence/timeline/marks), `/api/findings`,
+  `/api/facts?kind=&limit=`, `/api/entities?kind=`, `/api/graph`,
+  `/api/evidence`, unknown paths → 404.
+- `export-case` emits a simplified CASE/UCO profile: `@context` +
+  `@graph`; entities map to `uco-identity:Identity` (User),
+  `uco-object:Device` (Host), `uco-observable:*` (Process/File/NetworkFlow/
+  NetworkEndpoint/Service/Task/WindowsRegistryKey), `forse:LogonSession`;
+  edges → `uco-relationship:Relationship`; findings → `forse:Finding` with
+  embedded facts and edge refs; marks → `forse:Mark`; case header →
+  `forse:Case`. The file is plain JSON (validated with std.json in tests and
+  with `python3 -m json.tool` on real corpora).
+- WASM-плагины, PDF-отчёт и STIX из Ф5-спеки отложены.

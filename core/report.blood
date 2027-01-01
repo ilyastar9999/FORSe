@@ -144,12 +144,30 @@ pub fn report_html() -> str needs { sql.Db } fails { sql.Error } {
     }
     out.push_str("</table>")
 
+    out.push_str(report_marks()?)
     out.push_str("</body></html>")
     out.to_str() ?? ""
 }
 
+/// Analyst marks table (forse mark), newest last.
+pub fn report_marks() -> str needs { sql.Db } fails { sql.Error } {
+    let out = std.bytes.Bytes.new()
+    let rows = marks_list()?
+    out.push_str("<h2>Marks</h2>")
+    if rows.len() == 0u64 {
+        out.push_str("<p>no marks (add with: forse mark &lt;case&gt; &lt;entity-key&gt; [-m note])</p>")
+        return (out.to_str() ?? "").clone()
+    }
+    out.push_str("<table><tr><th>id</th><th>kind</th><th>target</th><th>note</th><th>created</th></tr>")
+    for m in rows {
+        out.push_str("<tr><td>${m.id}</td><td><code>${hesc(m.kind.clone())}</code></td><td><code>${hesc(m.target.clone())}</code></td><td>${hesc(m.note.clone())}</td><td><code>${hesc(m.created_at.clone())}</code></td></tr>")
+    }
+    out.push_str("</table>")
+    out.to_str() ?? ""
+}
+
 /// Parse a JSON array of integers `[1,2,3]` into a Vec<i64>.
-priv fn parse_id_list(s: str) -> Vec<i64> {
+pub fn parse_id_list(s: str) -> Vec<i64> {
     let out: Vec<i64> = Vec.new()
     let b = std.bytes.Bytes.new()
     let i: u64 = 0u64

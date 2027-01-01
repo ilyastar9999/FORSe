@@ -1,0 +1,318 @@
+/// Read-only local HTTP server (`forse serve`): minimal HTTP/1.1 over
+/// std.sys.Net, sequential (one request at a time). Routes:
+///   /                HTML report (findings + timeline + marks)
+///   /api/findings    findings as JSON
+///   /api/facts?kind=&limit=N   facts as JSON
+///   /api/entities?kind=&limit=N  entities as JSON
+///   /api/graph       graph nodes+edges as JSON
+///   /api/evidence    evidence list as JSON
+namespace forse.core
+
+@derive(sql.Row)
+priv struct SvFind {
+    id: i64
+    severity: str
+    title: str
+    attack: str
+    rule: str
+    t_ns: Option<i64>
+}
+
+@derive(sql.Row)
+priv struct SvFact {
+    id: i64
+    kind: str
+    time_ns: Option<i64>
+    locator: str
+    plugin: str
+    confidence: f64
+    attrs: str
+}
+
+@derive(sql.Row)
+priv struct SvEntity {
+    id: i64
+    kind: str
+    key: str
+    label: str
+}
+
+@derive(sql.Row)
+priv struct SvEdge {
+    id: i64
+    src: i64
+    dst: i64
+    relation: str
+    hard: i64
+}
+
+@derive(sql.Row)
+priv struct SvEv {
+    id: i64
+    sha256: str
+    size: i64
+    format: str
+    path: str
+    host_hint: Option<str>
+    status: str
+}
+
+/// Serve the case read-only until interrupted. `host` is an IP literal
+/// (127.0.0.1 by default; 0.0.0.0 exposes the case to the network).
+pub fn serve_http(host: str, port: u16) -> () needs { std.sys.Net, std.sys.Stdio, sql.Db } fails { std.sys.IoError, std.Malformed, sql.Error } {
+    let ip = std.sys.IpAddr.parse(host)?
+    let addr = std.sys.SocketAddr.from_ip(ip, port)
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32, v6_only: .None }
+    let lfd = std.sys.Net.listen(addr, opts)?
+    defer std.sys.Net.close_quiet(move lfd)
+    std.sys.Stdio.write_out("forse serve: http://${std.sys.SocketAddr.text(addr)}  (Ctrl-C to stop)\n") ?? ()
+    while true {
+        let conn = std.sys.Net.accept(lfd)?
+        let _ok: bool = try {
+            handle_conn(conn)?
+            true
+        } catch {
+            _ => false,
+        }
+        let _ = _ok
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+/// Read the request head, route it, write the response.
+priv fn handle_conn(conn: std.os.Fd) -> () needs { std.sys.Net, std.sys.Stdio, sql.Db } fails { std.sys.IoError, std.Malformed, sql.Error } {
+    let buf = std.bytes.Bytes.new()
+    let head: u64 = 0
+    while head == 0u64 && buf.len() < 65536u64 {
+        let n = std.sys.Net.recv_upto(conn, mut buf, 65536u64)?
+        if n == 0u64 {
+            break
+        }
+        head = find_crlfcrlf(buf.view_of())
+    }
+    if head == 0u64 {
+        return ()
+    }
+    // first line: "GET /path HTTP/1.1"
+    let view = buf.view_of()
+    let sp1 = find_byte(view, 0u64, ' ')
+    if sp1 == 0u64 {
+        return ()
+    }
+    let sp2 = find_byte(view, sp1 + 1u64, ' ')
+    if sp2 == 0u64 || sp2 <= sp1 + 1u64 {
+        return ()
+    }
+    let target = std.text.from_utf8_slice(view[sp1 + 1u64..sp2])?
+    let (path, kind_q, limit_q) = split_query(target)
+    let (status, ctype, body) = route(path, kind_q, limit_q)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ${status}\r\nContent-Type: ${ctype}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    out.push_str(body)
+    std.sys.Net.send(conn, out.view_of())?
+}
+
+/// Index of the first occurrence of "\r\n\r\n" at or after `from`; 0 when absent.
+priv fn find_crlfcrlf(b: [u8]) -> u64 {
+    let n = b.len()
+    if n < 4u64 {
+        return 0u64
+    }
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        if b[i] == '\r' && b[i + 1u64] == '\n' && b[i + 2u64] == '\r' && b[i + 3u64] == '\n' {
+            return i + 4u64
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+/// Index of the first byte `c` at or after `from`; 0 when absent.
+priv fn find_byte(b: [u8], from: u64, c: u8) -> u64 {
+    let n = b.len()
+    let i: u64 = from
+    while i < n {
+        if b[i] == c {
+            return i
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+/// Split "/path?k=v&k2=v2" -> (path, kind, limit-as-string or "").
+priv fn split_query(target: str) -> (str, str, str) {
+    if !(target.contains("?")) {
+        return (target.clone(), "".clone(), "".clone())
+    }
+    let parts = target.split("?")
+    let path = parts[0].clone()
+    let kind: str = "".clone()
+    let limit: str = "".clone()
+    if parts.len() > 1u64 {
+        let kvs = parts[1].split("&")
+        for kv in kvs {
+            if kv.starts_with("kind=") {
+                kind = kv[5u64..].clone()
+            } else if kv.starts_with("limit=") {
+                limit = kv[6u64..].clone()
+            }
+        }
+    }
+    (path, kind, limit)
+}
+
+/// Route a GET request to a response body. Returns (status, content-type, body).
+priv fn route(path: str, kind_q: str, limit_q: str) -> (str, str, str) needs { sql.Db } fails { sql.Error } {
+    if path == "/" {
+        let html = report_html()?
+        return ("200 OK".clone(), "text/html; charset=utf-8".clone(), html)
+    }
+    if path == "/api/findings" {
+        return ("200 OK".clone(), "application/json".clone(), findings_json()?)
+    }
+    if path == "/api/facts" {
+        let limit: i64 = if limit_q.is_empty() { 200i64 } else { std.num.parse_i64(limit_q) ?? 200i64 }
+        let kind: Option<str> = if kind_q.is_empty() { .None } else { .Some(kind_q.clone()) }
+        return ("200 OK".clone(), "application/json".clone(), facts_json(kind, limit)?)
+    }
+    if path == "/api/entities" {
+        let kind: Option<str> = if kind_q.is_empty() { .None } else { .Some(kind_q.clone()) }
+        return ("200 OK".clone(), "application/json".clone(), entities_json(kind)?)
+    }
+    if path == "/api/graph" {
+        return ("200 OK".clone(), "application/json".clone(), graph_json()?)
+    }
+    if path == "/api/evidence" {
+        return ("200 OK".clone(), "application/json".clone(), evidence_json()?)
+    }
+    ("404 Not Found".clone(), "application/json".clone(), "{\"error\":\"not found\"}".clone())
+}
+
+priv fn findings_json() -> str needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, severity, title, attack, rule, t_ns FROM findings ORDER BY id".query_as<SvFind>()?
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    let first = true
+    for r in rows {
+        if !first { out.push_str(",") }
+            first = false
+        out.push_str("{\"id\":${r.id},\"severity\":\"${jstr(r.severity.clone())}\",\"title\":\"${jstr(r.title.clone())}\",")
+        out.push_str("\"attack\":\"${jstr(r.attack.clone())}\",\"rule\":\"${jstr(r.rule.clone())}\"")
+        if r.t_ns is .Some(t) {
+            out.push_str(",\"time_ns\":${t}")
+        }
+        out.push_str("}")
+    }
+    out.push_str("]")
+    out.to_str() ?? ""
+}
+
+priv fn facts_json(kind: Option<str>, limit: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<SvFact> = match kind {
+        .Some(k) => sql"SELECT id, kind, time_ns, locator, plugin, confidence, attrs FROM facts WHERE kind = ${k} ORDER BY time_ns IS NULL, time_ns, id LIMIT ${limit}".query_as<SvFact>()?,
+        .None => sql"SELECT id, kind, time_ns, locator, plugin, confidence, attrs FROM facts ORDER BY time_ns IS NULL, time_ns, id LIMIT ${limit}".query_as<SvFact>()?,
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    let first = true
+    for r in rows {
+        if !first { out.push_str(",") }
+            first = false
+        out.push_str("{\"id\":${r.id},\"kind\":\"${jstr(r.kind.clone())}\",")
+        if r.time_ns is .Some(t) {
+            out.push_str("\"time_ns\":${t},")
+        } else {
+            out.push_str("\"time_ns\":null,")
+        }
+        out.push_str("\"locator\":\"${jstr(r.locator.clone())}\",\"plugin\":\"${jstr(r.plugin.clone())}\",\"confidence\":${r.confidence},")
+        out.push_str("\"attrs\":")
+        out.push_str(r.attrs.clone())
+        out.push_str("}")
+    }
+    out.push_str("]")
+    out.to_str() ?? ""
+}
+
+priv fn entities_json(kind: Option<str>) -> str needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<SvEntity> = match kind {
+        .Some(k) => sql"SELECT id, kind, key, label FROM entities WHERE kind = ${k} ORDER BY id".query_as<SvEntity>()?,
+        .None => sql"SELECT id, kind, key, label FROM entities ORDER BY id".query_as<SvEntity>()?,
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    let first = true
+    for r in rows {
+        if !first { out.push_str(",") }
+            first = false
+        out.push_str("{\"id\":${r.id},\"kind\":\"${jstr(r.kind.clone())}\",\"key\":\"${jstr(r.key.clone())}\",\"label\":\"${jstr(r.label.clone())}\"}")
+    }
+    out.push_str("]")
+    out.to_str() ?? ""
+}
+
+priv fn graph_json() -> str needs { sql.Db } fails { sql.Error } {
+    let nodes = sql"SELECT id, kind, key, label FROM entities ORDER BY id".query_as<SvEntity>()?
+    let edges = sql"SELECT id, src, dst, relation, hard FROM edges ORDER BY id".query_as<SvEdge>()?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"nodes\":[")
+    let first = true
+    for n in nodes {
+        if !first { out.push_str(",") }
+            first = false
+        out.push_str("{\"id\":${n.id},\"kind\":\"${jstr(n.kind.clone())}\",\"key\":\"${jstr(n.key.clone())}\",\"label\":\"${jstr(n.label.clone())}\"}")
+    }
+    out.push_str("],\"edges\":[")
+    let first2 = true
+    for e in edges {
+        if !first2 { out.push_str(",") }
+            first2 = false
+        let hard = if e.hard != 0i64 { "true" } else { "false" }
+        out.push_str("{\"id\":${e.id},\"src\":${e.src},\"dst\":${e.dst},\"relation\":\"${jstr(e.relation.clone())}\",\"hard\":${hard}}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+priv fn evidence_json() -> str needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, sha256, size, format, path, host_hint, status FROM evidence ORDER BY id".query_as<SvEv>()?
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    let first = true
+    for r in rows {
+        if !first { out.push_str(",") }
+            first = false
+        let h: str = match r.host_hint {
+            .Some(x) => "\"${jstr(x)}\"".clone(),
+            .None => "null".clone(),
+        }
+        out.push_str("{\"id\":${r.id},\"sha256\":\"${jstr(r.sha256.clone())}\",\"size\":${r.size},\"format\":\"${jstr(r.format.clone())}\",\"path\":\"${jstr(r.path.clone())}\",\"host\":${h},\"status\":\"${jstr(r.status.clone())}\"}")
+    }
+    out.push_str("]")
+    out.to_str() ?? ""
+}
+
+test "serve http helpers" {
+    assert find_crlfcrlf(std.bytes.of_str("GET / HTTP/1.1\r\n\r\n").view_of()) == 18u64
+    assert find_crlfcrlf(std.bytes.of_str("abc").view_of()) == 0u64
+    assert find_byte(std.bytes.of_str("GET /x").view_of(), 0u64, ' ') == 3u64
+    let (p, k, l) = split_query("/api/facts?kind=win.evtx.4624&limit=10".clone())
+    assert p == "/api/facts"
+    assert k == "win.evtx.4624"
+    assert l == "10"
+    let (p2, k2, l2) = split_query("/".clone())
+    assert p2 == "/"
+    assert k2 == ""
+    assert l2 == ""
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("forse-serve")?
+        defer t.close_quiet()
+        let db = t.join("case.db")?
+        provide { sql.sqlite.Open(db, .{}) } {
+            let (st, ct, _) = route("/api/nope", "".clone(), "".clone())?
+            assert st == "404 Not Found"
+            assert ct == "application/json"
+        }
+    }
+}

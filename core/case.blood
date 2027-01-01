@@ -51,6 +51,27 @@ pub fn init_schema() -> () needs { sql.Db } fails { sql.Error } {
     sql.exec_script(SCHEMA_SQL)?
 }
 
+/// Analyst note attached to an entity key (`forse mark`).
+@derive(sql.Row)
+pub struct MarkRow {
+    pub id: i64
+    pub kind: str
+    pub target: str
+    pub note: str
+    pub created_at: str
+}
+
+/// Store (or append to) an analyst mark on `target` (entity key or fact id).
+pub fn mark_add(kind: str, target: str, note: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO marks (kind, target, note) VALUES (${kind}, ${target}, ${note})".exec()?
+    sql"SELECT last_insert_rowid()".scalar<i64>()?
+}
+
+/// All marks, oldest first.
+pub fn marks_list() -> Vec<MarkRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, kind, target, note, created_at FROM marks ORDER BY id".query_as<MarkRow>()?
+}
+
 pub fn kv_set(k: str, v: str) -> () needs { sql.Db } fails { sql.Error } {
     let _ = sql"INSERT INTO kv (k, v) VALUES (${k}, ${v}) ON CONFLICT(k) DO UPDATE SET v = excluded.v".exec()?
 }
@@ -239,6 +260,24 @@ priv fn walk_into(p: str, mut out: Vec<str>) -> () needs { std.sys.Fs } fails { 
     } else {
         if st.kind is std.sys.FileKind.File && !p.ends_with(".part") {
             out.push(p.clone())
+        }
+    }
+}
+
+test "marks add and list" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("forse-marks")?
+        defer t.close_quiet()
+        let db = t.join("case.db")?
+        provide { sql.sqlite.Open(db, .{}) } {
+            forse.core.init_schema()?
+            let mid = forse.core.mark_add("entity", "user:s-1-5-20", "suspicious svc account")?
+            assert mid > 0i64
+            let rows = forse.core.marks_list()?
+            assert rows.len() == 1u64
+            assert rows[0].kind == "entity"
+            assert rows[0].target == "user:s-1-5-20"
+            assert rows[0].note == "suspicious svc account"
         }
     }
 }
