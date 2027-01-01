@@ -93,10 +93,7 @@ Pipeline fixes found by this run:
 
 ## Open items
 
-- Memory dump: 6.4 GB winpmem dump was made on the VM, but the compressed transfer to the
-  workstation stalled at ~1 GB (Wi-Fi); to be finished/parsed later (no memory parser yet).
-- Registry hives (SAM/SYSTEM saves exist in `C:\ProgramData\Temp\Support`), Prefetch, USN,
-  pcap parser — not implemented yet.
+- Memory dump parser — done (see below). LNK parser — done (see below).
 
 
 ## Registry (done after the round)
@@ -158,3 +155,36 @@ outside their package root, so a BLOOD_CC `-I` wrapper does not work.
 
 Core additions needed by the UI: normalize now emits entities/edges for 4720 (User +
 `created_account`) and 1102/104 (Log + `cleared_log`) so those findings have graph anchors.
+
+## Memory parser (done after the round)
+
+`core/mem.blood`: raw Windows memory dumps (winpmem `.mem`, detected as `mem_raw`;
+crash dumps PAGEDU64 / LiEM / hiberfil signatures remain separate formats).
+
+- EPROCESS pool-scan: pooltag `Proc` candidates validated by PID, printable
+  ImageFileName, plausible FILETIME CreateTime, and PML4 self-map signature
+  (PML4[0x1ED] must point back at the DTB page) — then deduplicated and confirmed
+  through ActiveProcessLinks (Blink->Flink connectivity).
+- Offsets for build 14393 (verified against the volatility3 oracle):
+  UniqueProcessId +0x2E0, InheritedFromUniqueProcessId +0x3D0, ActiveProcessLinks
+  +0x2E8, ImageFileName +0x438, PEB +0x3E8, DTB (KPROCESS+0x28).
+- CommandLine: DirectoryTableBase -> virtual address translation (PML4/PDPT/PD/PT,
+  2 MiB and 1 GiB pages) -> PEB -> ProcessParameters -> UNICODE_STRING.
+- netscan-lite: pool tags `UdpA`/`TcpE` -> `mem.win.netscan` (proto, ports, state);
+  IP addresses are not emitted yet (unreliable _LOCAL_ADDRESS chain from pool objects).
+- Facts: `mem.win.pslist` (pid, ppid, image, created_ns, exited, offset locator),
+  `mem.win.cmdline`, `mem.win.netscan`. CLI: `forse mem <case> <dump>`;
+  `forse analyze` builds Process/Endpoint entities; rule `corr.mem_suspicious_cmdline`
+  (powershell -enc/-w hidden/iex/FromBase64String).
+- Verification vs oracle on citadeldc01.mem (Server 2016, 2 GB): 41 processes found
+  vs 40 in volatility3 pslist, 1:1 by name (terminated via ExitTime); cmdlines match
+  (csrss/wininit/smss/...). 15 rules total.
+
+## LNK parser (done after the round)
+
+`core/lnk.blood` — Windows Shell LNK ([MS-SHLLINK]): header (LinkFlags, FileAttr,
+3×FILETIME, FileSize), LinkTargetIDList skip, LinkInfo (VolumeID + LocalBasePath),
+StringData (NAME/RELATIVE_PATH/WORKING_DIR/COMMAND_LINE_ARGUMENTS/ICON_LOCATION,
+IsUnicode), ExtraData scan (TrackerData MachineID). Fact `win.lnk.entry`
+(target_path, args, relative_path, working_dir, icon, machine_id, times, file_size).
+Detect: `.lnk` -> ShellLink. Unit-tested on a synthetic byte-exact .lnk.
