@@ -153,6 +153,28 @@ pub fn ingest_image(
                             }
                         }
                     }
+                    // Shell LNK files (Recent / Desktop / user dirs)
+                    for r in recs {
+                        let low = std.text.ascii_lower_str(r.name.clone())
+                        if low.ends_with(".lnk") && r.in_use && r.size > 4u64 && r.size < 1048576u64 && r.runs.len() > 0u64 {
+                            let disp = std.text.ascii_lower_str(ntfs_path(recs.clone(), r.rec_no))
+                            let wanted = disp.contains("/recent/") || disp.contains("/desktop/") || disp.contains("/microsoft/internet explorer/quick launch/") || disp.contains("/start menu/")
+                            if wanted {
+                                let lb = ntfs_read_file(img, vol, r)?
+                                if lb.len() > 4u64 && std.bytes.starts_with(lb.view_of(), [0x4cu8, 0x00u8, 0x00u8, 0x00u8]) {
+                                    let lsha = std.enc.hex_str(std.crypto.sha256(lb.view_of()))
+                                    if evidence_id_by_sha(lsha)? is .None {
+                                        let leid = insert_evidence(lsha, lb.len().to_i64(), "${short}:${disp}", "shell_link", host_hint)?
+                                        let lnf = ingest_lnk(lb.view_of(), lsha, leid, host_hint)?
+                                        let _ = insert_coverage(leid, "win.ntfs@0.1.0", "ok", "extracted from ${short} at ${disp}")?
+                                        let _ = insert_coverage(leid, "win.lnk@0.1.0", "ok", "facts=${lnf}")?
+                                        files += 1u64
+                                        facts += lnf
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // $Extend\$UsnJrnl:$J — USN change journal (named $DATA stream)
                     for r in recs {
                         if r.name == "$$UsnJrnl" && r.in_use && r.streams.len() > 0u64 {

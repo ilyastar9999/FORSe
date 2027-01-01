@@ -94,7 +94,7 @@ pub fn lnk_parse(d: [u8]) -> Option<LnkEntry> {
     if d[0] != 0x4cu8 {
         return .None
     }
-    if d[4] != 0x01u8 || d[5] != 0x14u8 || d[6] != 0x02u8 || d[7] != 0x14u8 {
+    if d[4] != 0x01u8 || d[5] != 0x14u8 || d[6] != 0x02u8 || d[7] != 0x00u8 {
         return .None
     }
     if d[12] != 0xc0u8 || d[19] != 0x46u8 {
@@ -234,8 +234,8 @@ pub fn ingest_lnk(raw: [u8], sha: str, evidence_id: i64, host: Option<str>) -> u
         .Some(h) => h.trim().clone(),
         .None => "unknown".clone(),
     }
-    let attrs = "{\"host\":\"${jstr(hostname.clone())}\",\"args\":\"${jstr(e.args.clone())}\",\"relative_path\":\"${jstr(e.relative_path.clone())}\",\"working_dir\":\"${jstr(e.working_dir.clone())}\",\"icon\":\"${jstr(e.icon.clone())}\",\"machine_id\":\"${jstr(e.machine_id.clone())}\",\"file_size\":${e.file_size},\"created_ns\":${e.created_ns},\"accessed_ns\":${e.accessed_ns},\"written_ns\":${e.written_ns}}"
-    let loc = "lnk@${e.relative_path.clone()}"
+    let attrs = "{\"host\":\"${jstr(hostname.clone())}\",\"target_path\":\"${jstr(e.target_path.clone())}\",\"args\":\"${jstr(e.args.clone())}\",\"relative_path\":\"${jstr(e.relative_path.clone())}\",\"working_dir\":\"${jstr(e.working_dir.clone())}\",\"icon\":\"${jstr(e.icon.clone())}\",\"machine_id\":\"${jstr(e.machine_id.clone())}\",\"file_size\":${e.file_size},\"created_ns\":${e.created_ns},\"accessed_ns\":${e.accessed_ns},\"written_ns\":${e.written_ns}}"
+    let loc = "lnk@${if e.target_path.len() > 0u64 { e.target_path.clone() } else { e.relative_path.clone() }}"
     let key = fact_key(sha, loc, "win.lnk.entry".clone(), LNK_PLUGIN)
     let t: Option<i64> = if e.written_ns > 0i64 { .Some(e.written_ns) } else { .None }
     if insert_fact(key, "win.lnk.entry".clone(), evidence_id, loc, t, "source", LNK_PLUGIN, attrs, 1.0f64)? {
@@ -248,8 +248,12 @@ pub fn ingest_lnk(raw: [u8], sha: str, evidence_id: i64, host: Option<str>) -> u
 test "lnk parses synthetic shortcut with LinkInfo and StringData" {
     let b = std.bytes.Bytes.new()
     lnk_fill(mut b)
-    let e = match lnk_parse(b.view_of()) {
-        .Some(x) => x,
+    let x = lnk_parse(b.view_of())
+    if x is .None {
+        assert false
+    }
+    let e = match x {
+        .Some(v) => v,
         .None => return,
     }
     assert e.target_path == "C:\\data\\report.txt"
@@ -280,7 +284,9 @@ priv fn lnk_push16(mut b: std.bytes.Bytes, v: u64) -> () {
 }
 
 priv fn lnk_push_str(mut b: std.bytes.Bytes, s: str) -> () {
-    // UTF-16LE with a terminating NUL: the [MS-SHLLINK] StringData layout.
+    // [MS-SHLLINK] StringData: u16 character count (including the NUL terminator)
+    // followed by UTF-16LE characters and a terminating NUL.
+    lnk_push16(mut b, s.len() + 1u64)
     let i: u64 = 0u64
     while i < s.len() {
         b.push_byte(s.byte(i))
@@ -292,14 +298,13 @@ priv fn lnk_push_str(mut b: std.bytes.Bytes, s: str) -> () {
 }
 
 priv fn lnk_fill(mut b: std.bytes.Bytes) -> () {
-    let b = std.bytes.Bytes.new()
     // SHELL_LINK_HEADER: HeaderSize 0x4C.
     lnk_push32(mut b, 0x0000004cu64)
     // LinkCLSID 00021401-0000-0000-C000-000000000046 (little-endian GUID bytes).
     b.push_byte(0x01u8)
     b.push_byte(0x14u8)
     b.push_byte(0x02u8)
-    b.push_byte(0x14u8)
+    b.push_byte(0x00u8)
     b.push_byte(0x10u8)
     b.push_byte(0x00u8)
     b.push_byte(0x00u8)
@@ -312,8 +317,8 @@ priv fn lnk_fill(mut b: std.bytes.Bytes) -> () {
     b.push_byte(0x00u8)
     b.push_byte(0x00u8)
     b.push_byte(0x46u8)
-    // LinkFlags: HasLinkInfo | IsUnicode.
-    lnk_push32(mut b, 0x82u64)
+    // LinkFlags: HasLinkInfo | RelativePath | WorkingDir | Args | Icon | IsUnicode.
+    lnk_push32(mut b, 0xfau64)
     // FileAttributes: FILE_ATTRIBUTE_NORMAL.
     lnk_push32(mut b, 0x80u64)
     // CreationTime / AccessTime / WriteTime (FILETIME): a fixed nonzero value.
@@ -326,16 +331,17 @@ priv fn lnk_fill(mut b: std.bytes.Bytes) -> () {
     // FileSize = 1024, IconIndex = 0.
     lnk_push32(mut b, 1024u64)
     lnk_push32(mut b, 0u64)
-    // ShowCommand = 1, HotKey = 0, Reserved1/2 = 0.
+    // ShowCommand = 1, HotKey = 0, Reserved1 = 0, Reserved2 = 0 (header ends at 0x4C).
     lnk_push32(mut b, 1u64)
+    lnk_push32(mut b, 0u64)
     lnk_push32(mut b, 0u64)
     lnk_push32(mut b, 0u64)
     // LinkInfo: VolumeID + LocalBasePath.
     // Layout: size u32, header u32(0x1C), flags u32, VolumeIDOffset u32, LocalBasePathOffset u32,
     // CommonNetworkRelativeLinkOffset u32, CommonPathSuffixOffset u32 — 28 bytes of header.
-    let vol_size: u64 = 16u64 + 6u64 // label "VOLUME"
-    let lbp_off: u64 = 28u64 + 16u64
-    lnk_push32(mut b, 28u64 + 16u64 + 8u64) // size: header + VolumeID + one path string of 8
+    let vol_size: u64 = 16u64 + 4u64 // VolumeID header + label "VOL\0"
+    let lbp_off: u64 = 28u64 + 20u64
+    lnk_push32(mut b, 48u64 + 19u64 + 1u64) // size: header+VolumeID (48) + path + NUL + suffix NUL
     lnk_push32(mut b, 0x1cu64)
     lnk_push32(mut b, 0x02u64)
     lnk_push32(mut b, 0x1cu64)
@@ -352,9 +358,12 @@ priv fn lnk_fill(mut b: std.bytes.Bytes) -> () {
     b.push_byte('L')
     b.push_byte(0u8)
     // LocalBasePath (NUL-terminated) + CommonPathSuffix (empty, NUL).
-    b.push_byte('C')
-    b.push_byte(':')
-    b.push_byte('\\')
+    let tgt = "C:\\data\\report.txt"
+    let ti: u64 = 0u64
+    while ti < tgt.len() {
+        b.push_byte(tgt.byte(ti))
+        ti += 1u64
+    }
     b.push_byte(0u8)
     b.push_byte(0u8)
     // StringData: RELATIVE_PATH, WORKING_DIR, COMMAND_LINE_ARGUMENTS, ICON_LOCATION.
@@ -362,5 +371,19 @@ priv fn lnk_fill(mut b: std.bytes.Bytes) -> () {
     lnk_push_str(mut b, "C:\\data")
     lnk_push_str(mut b, "-v")
     lnk_push_str(mut b, "C:\\ico.dll")
+    // ExtraData: TrackerData block (MachineID "LAB-BOX" in a 16-byte field) + terminal block.
+    lnk_push32(mut b, 8u64 + 16u64)
+    lnk_push32(mut b, 0xa0000003u64)
+    let mid = "LAB-BOX"
+    let mi: u64 = 0u64
+    while mi < mid.len() {
+        b.push_byte(mid.byte(mi))
+        mi += 1u64
+    }
+    while mi < 16u64 {
+        b.push_byte(0u8)
+        mi += 1u64
+    }
+    lnk_push32(mut b, 0u64)
 }
 
